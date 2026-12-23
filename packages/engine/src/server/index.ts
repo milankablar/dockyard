@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { AgeVault, openDatabase } from "@dockyard/core";
+import { AgeVault, type DockyardMode, openDatabase } from "@dockyard/core";
 import { inferWebhookChannel, WebhookAlertAdapter } from "../adapters/alert.ts";
 import { ResticBackupAdapter } from "../adapters/backup.ts";
 import { UnixSocketCaddyAdapter } from "../adapters/caddy.ts";
@@ -37,6 +37,33 @@ function parseCliFlag(args: string[], flag: string): string | undefined {
 export interface SelfContainerResolution {
   selfContainerId: string | null;
   dataVolumeName: string;
+}
+
+export type CloudflaredBootAction = "permanent" | "quick" | "none";
+
+export interface CloudflaredBootDecisionInput {
+  setupComplete: boolean;
+  mode: DockyardMode;
+  hasPermanentTunnelToken: boolean;
+  quickTunnelEnabled: boolean;
+}
+
+/**
+ * Determines which Cloudflare Tunnel action to perform on control-plane boot.
+ * Preserves/restores the permanent tunnel whenever Cloudflare mode already has
+ * a tunnel token in the vault (even if Setup Wizard hasn't finished yet) so a
+ * restart/upgrade never clobbers a configured permanent tunnel with a Quick Tunnel.
+ */
+export function decideCloudflaredBootAction(
+  input: CloudflaredBootDecisionInput,
+): CloudflaredBootAction {
+  if (input.mode === "cloudflare" && input.hasPermanentTunnelToken) {
+    return "permanent";
+  }
+  if (!input.setupComplete && input.quickTunnelEnabled) {
+    return "quick";
+  }
+  return "none";
 }
 
 /**
@@ -489,34 +516,37 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
     console.warn("[dockyard] Caddy Unix socket not reachable at boot; watcher will sync on start");
   }
 
-  // Mint setup token & optionally boot Minute 0 Quick Tunnel if setup is not complete
+  const hasPermanentTunnelToken =
+    sysCfg.mode === "cloudflare" &&
+    Boolean(await vault.getSystemSecret(CLOUDFLARE_TUNNEL_TOKEN_VAULT_KEY));
+  const cloudflaredBootAction = decideCloudflaredBootAction({
+    setupComplete: setupState.setupComplete,
+    mode: sysCfg.mode,
+    hasPermanentTunnelToken,
+    quickTunnelEnabled: env.DOCKYARD_QUICK_TUNNEL !== "false",
+  });
+
+  // Mint setup token & print setup URLs if setup is not complete
+  let mintedSetupToken: string | null = null;
   if (!setupState.setupComplete) {
     const minted = await mintSetupToken(dbHandle.db, clock, DEFAULT_SETUP_TOKEN_TTL_MINUTES);
+    mintedSetupToken = minted.token;
     const localSetupUrl = `http://hq.localhost:${httpPort}/setup?token=${minted.token}`;
     console.log("====================================================================");
     console.log(`  Dockyard Setup Wizard Ready (token valid ${DEFAULT_SETUP_TOKEN_TTL_MINUTES}m)`);
     console.log(`  Local:        ${localSetupUrl}`);
+    if (cloudflaredBootAction === "permanent") {
+      console.log(`  Permanent:    https://hq.${sysCfg.domain}/setup`);
+    }
     console.log("  Refresh link: docker exec dockyard dockyard --setup-token");
     console.log("====================================================================");
-    if (env.DOCKYARD_QUICK_TUNNEL !== "false") {
-      cloudflared
-        .startQuickTunnel()
-        .then((qt) => {
-          console.log(`  Quick Tunnel: ${qt.quickTunnelUrl}/setup?token=${minted.token}`);
-        })
-        .catch((error) => {
-          console.warn(
-            "[dockyard] Quick Tunnel unavailable (continuing with local setup URL):",
-            error instanceof Error ? error.message : String(error),
-          );
-        });
-    }
-  } else if (sysCfg.mode === "cloudflare") {
+  }
+
+  if (cloudflaredBootAction === "permanent") {
     // Ensure permanent Cloudflare Tunnel container & net-tunnel attachment after host/container restart
     void (async () => {
       const status = await cloudflared.getStatus().catch(() => null);
-      const hasToken = Boolean(await vault.getSystemSecret(CLOUDFLARE_TUNNEL_TOKEN_VAULT_KEY));
-      if (hasToken && (!status?.running || status.mode !== "permanent")) {
+      if (!status?.running || status.mode !== "permanent") {
         await cloudflared.swapToPermanentTunnel();
         console.log("[dockyard] Restored permanent Cloudflare Tunnel container");
       }
@@ -526,6 +556,19 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
         error instanceof Error ? error.message : String(error),
       );
     });
+  } else if (cloudflaredBootAction === "quick" && mintedSetupToken) {
+    const setupToken = mintedSetupToken;
+    cloudflared
+      .startQuickTunnel()
+      .then((qt) => {
+        console.log(`  Quick Tunnel: ${qt.quickTunnelUrl}/setup?token=${setupToken}`);
+      })
+      .catch((error) => {
+        console.warn(
+          "[dockyard] Quick Tunnel unavailable (continuing with local setup URL):",
+          error instanceof Error ? error.message : String(error),
+        );
+      });
   }
 
   // Start Caddy Docker event watcher & background timers
