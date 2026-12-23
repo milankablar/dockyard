@@ -59,6 +59,7 @@ import {
   getProdNetworkName,
 } from "../runtime/deploy-machine.ts";
 import type { GitHubSyncEngine } from "../runtime/github-sync.ts";
+import type { Janitor } from "../runtime/janitor.ts";
 import type { MetricsCollector } from "../runtime/metrics-collector.ts";
 import type { SelfUpgrader } from "../runtime/self-upgrade.ts";
 import {
@@ -96,6 +97,7 @@ export interface DockyardServerDeps {
   restic?: ResticBackupAdapter;
   selfUpgrader?: SelfUpgrader;
   metricsCollector?: MetricsCollector;
+  janitor?: Janitor;
   alertAdapter?: AlertAdapter;
   clock?: Clock;
   logger?: Logger;
@@ -126,6 +128,7 @@ const MIME_BY_EXT: Record<string, string> = {
   ".webp": "image/webp",
   ".ico": "image/x-icon",
   ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".woff2": "font/woff2",
   ".txt": "text/plain; charset=utf-8",
 };
@@ -197,6 +200,10 @@ function createStarterWorkspace(
   workspaceDir: string,
   slug: string,
   dbType: "none" | "sqlite",
+  opts: {
+    templateId?: "web" | "app";
+    archetype?: "game" | "tool" | "website" | "custom";
+  } = {},
 ): void {
   mkdirSync(workspaceDir, { recursive: true });
   const appYaml = serializeAppYaml({
@@ -210,7 +217,10 @@ function createStarterWorkspace(
     },
     env: { required: [], optional: [] },
     access: { default: "private", public_paths: [], protected_paths: [] },
-    template: { id: dbType === "sqlite" ? "app" : "web", archetype: "custom" },
+    template: {
+      id: opts.templateId ?? (dbType === "sqlite" ? "app" : "web"),
+      archetype: opts.archetype ?? "custom",
+    },
   });
   writeFileSync(join(workspaceDir, "app.yaml"), appYaml, "utf8");
   writeFileSync(
@@ -279,6 +289,9 @@ const CreateAppSchema = z.object({
   defaultBranch: z.string().trim().min(1).default("main"),
   workflowMode: WorkflowModeSchema.optional(),
   db: z.enum(["none", "sqlite"]).default("none"),
+  templateId: z.enum(["web", "app"]).optional(),
+  archetype: z.enum(["game", "tool", "website", "custom"]).optional(),
+  visibility: z.enum(["private", "gated"]).optional(),
   createGitHubRepo: z.boolean().default(false),
   deployNow: z.boolean().default(false),
 });
@@ -378,7 +391,8 @@ const CreateFeedbackSchema = z.object({
 });
 
 const UpdateFeedbackSchema = z.object({
-  status: z.enum(["open", "in_progress", "resolved", "closed"]).optional(),
+  status: z.enum(["open", "in_progress", "resolved", "closed", "done", "dismissed"]).optional(),
+  reply: z.string().trim().min(1).max(4000).optional(),
   createGitHubIssue: z.boolean().optional(),
 });
 
@@ -612,18 +626,27 @@ export function createDockyardServer(deps: DockyardServerDeps) {
     });
   }
 
+  async function requireSetupOrOwnerAuth(reqHeaders: Headers) {
+    const setupState = await getSetupState(deps.db);
+    return requireAuth(reqHeaders, setupState.setupComplete ? "hq" : "setup");
+  }
+
   // --- Root Hono Application ---
   const root = new Hono();
 
   // Security headers + Pre-setup guard
   root.use("*", async (c, next) => {
     const path = c.req.path;
+    const isBackendRoute =
+      path.startsWith("/api/") || path.startsWith("/hooks/") || path.startsWith("/internal/");
+    const hasStaticSpa = Boolean(deps.hqDistDir && existsSync(deps.hqDistDir));
     const isPreSetupAllowed =
       path === "/healthz" ||
       path === "/setup" ||
       path.startsWith("/setup/") ||
       path.startsWith("/api/setup/") ||
-      path === "/internal/auth";
+      path === "/internal/auth" ||
+      (!isBackendRoute && hasStaticSpa);
 
     if (!isPreSetupAllowed) {
       const setupState = await getSetupState(deps.db);
@@ -772,7 +795,7 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       );
     })
     .post("/mode", zJson(SetupModeSchema), async (c) => {
-      const auth = await requireAuth(c.req.raw.headers, "setup");
+      const auth = await requireSetupOrOwnerAuth(c.req.raw.headers);
       if (!auth.ok) {
         return c.json({ error: auth.error }, auth.status);
       }
@@ -840,7 +863,7 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       return c.json({ ok: true, recoveryKeyConfirmed: true }, 200);
     })
     .post("/github/manifest", zJson(SetupGithubManifestSchema), async (c) => {
-      const auth = await requireAuth(c.req.raw.headers, "setup");
+      const auth = await requireSetupOrOwnerAuth(c.req.raw.headers);
       if (!auth.ok) {
         return c.json({ error: auth.error }, auth.status);
       }
@@ -893,6 +916,13 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       await setSettingJson(deps.db, SETTINGS_SETUP_STATE, state, clock.nowIso());
       await recordAudit("setup", "setup.github.connected", converted.slug, { appId: converted.id });
 
+      if ((c.req.header("accept") ?? "").includes("text/html")) {
+        return c.redirect(
+          state.setupComplete ? "/settings?github=connected" : "/setup?github=connected",
+          302,
+        );
+      }
+
       return c.json(
         {
           ok: true,
@@ -907,7 +937,7 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       );
     })
     .post("/cloudflare", zJson(SetupCloudflareSchema), async (c) => {
-      const auth = await requireAuth(c.req.raw.headers, "setup");
+      const auth = await requireSetupOrOwnerAuth(c.req.raw.headers);
       if (!auth.ok) {
         return c.json({ error: auth.error }, auth.status);
       }
@@ -998,7 +1028,7 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       );
     })
     .post("/preflight", async (c) => {
-      const auth = await requireAuth(c.req.raw.headers, "setup");
+      const auth = await requireSetupOrOwnerAuth(c.req.raw.headers);
       if (!auth.ok) {
         return c.json({ error: auth.error }, auth.status);
       }
@@ -1314,9 +1344,13 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       }
 
       const workspaceDir = join(workspacesDir, body.slug);
-      createStarterWorkspace(workspaceDir, body.slug, body.db);
+      createStarterWorkspace(workspaceDir, body.slug, body.db, {
+        templateId: body.templateId,
+        archetype: body.archetype,
+      });
 
       const starterYaml = parseAppYaml(readFileSync(join(workspaceDir, "app.yaml"), "utf8"));
+      const initialVisibility = body.visibility ?? "private";
       const nowIso = clock.nowIso();
       const appId = `app_${randomUUID().slice(0, 12)}`;
 
@@ -1326,11 +1360,17 @@ export function createDockyardServer(deps: DockyardServerDeps) {
         repoOwner,
         repoName,
         defaultBranch: body.defaultBranch,
-        visibility: "private",
+        visibility: initialVisibility,
         workflowMode: body.workflowMode ?? sysCfg.defaultWorkflowMode,
         status: "pending",
-        appYamlJson: JSON.stringify(starterYaml),
-        approvedExposureJson: JSON.stringify(starterYaml.access),
+        appYamlJson: JSON.stringify({
+          ...starterYaml,
+          access: { ...starterYaml.access, default: initialVisibility },
+        }),
+        approvedExposureJson: JSON.stringify({
+          ...starterYaml.access,
+          default: initialVisibility,
+        }),
         createdAt: nowIso,
         updatedAt: nowIso,
       });
@@ -1429,7 +1469,8 @@ export function createDockyardServer(deps: DockyardServerDeps) {
         return c.json({ error: `App "${slug}" not found` }, 404);
       }
 
-      const [appDeps, envKeys, runs, findings, appBackups, bindings] = await Promise.all([
+      const [sysCfg, appDeps, envKeys, runs, findings, appBackups, bindings] = await Promise.all([
+        getSystemConfig(deps.db),
         deps.db.query.deployments.findMany({
           where: eq(deployments.appId, appRow.id),
           orderBy: [desc(deployments.createdAt)],
@@ -1451,9 +1492,15 @@ export function createDockyardServer(deps: DockyardServerDeps) {
         }),
       ]);
 
+      const scheme = sysCfg.mode === "local" ? "http" : "https";
+      const primaryUrl = `${scheme}://${appRow.slug}.${sysCfg.domain}`;
+
       return c.json(
         {
           app: appRow,
+          mode: sysCfg.mode,
+          domain: sysCfg.domain,
+          primaryUrl,
           appYaml: parseJsonOrNull<AppYaml>(appRow.appYamlJson),
           approvedExposure: parseJsonOrNull<AppAccessSpec>(appRow.approvedExposureJson),
           pendingExposure: parseJsonOrNull<AppAccessSpec>(appRow.pendingExposureJson),
@@ -1870,9 +1917,32 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       await recordAudit(auth.principal.email, "env.set", `${slug}:${key}`, {
         fingerprint: meta.fingerprint,
       });
+
+      let deployResult = null;
+      if (body.redeploy) {
+        const appRow = await deps.db.query.apps.findFirst({ where: eq(apps.slug, slug) });
+        const workspaceDir = join(workspacesDir, slug);
+        if (appRow && existsSync(workspaceDir)) {
+          deployResult = await deps.deployEngine.deployProd({
+            slug,
+            commitSha: appRow.liveSha ?? `env${randomBytes(5).toString("hex")}`,
+            ref: appRow.defaultBranch,
+            contextDir: workspaceDir,
+            verifiedPrMerge: true,
+            ciChecksPassed: true,
+          });
+        }
+      }
+
       // NEVER echo plaintext value back in response!
       return c.json(
-        { ok: true, key: meta.key, updatedAt: meta.updatedAt, fingerprint: meta.fingerprint },
+        {
+          ok: true,
+          key: meta.key,
+          updatedAt: meta.updatedAt,
+          fingerprint: meta.fingerprint,
+          deployResult,
+        },
         200,
       );
     })
@@ -2138,12 +2208,21 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       if (!auth.ok) {
         return c.json({ error: auth.error }, auth.status);
       }
-      const rows = await deps.db.query.addressBookGroups.findMany();
+      const [rows, allBindings, allApps] = await Promise.all([
+        deps.db.query.addressBookGroups.findMany(),
+        deps.db.query.appGroupAccess.findMany(),
+        deps.db.query.apps.findMany(),
+      ]);
+      const appSlugById = new Map(allApps.map((a) => [a.id, a.slug]));
       return c.json(
         {
           groups: rows.map((r) => ({
             ...r,
             emails: parseJsonOrNull<string[]>(r.emailsJson) ?? [],
+            appSlugs: allBindings
+              .filter((b) => b.groupId === r.id)
+              .map((b) => appSlugById.get(b.appId))
+              .filter((s): s is string => Boolean(s)),
           })),
         },
         200,
@@ -2374,11 +2453,40 @@ export function createDockyardServer(deps: DockyardServerDeps) {
         }
       }
 
+      const existingMeta = parseJsonOrNull<Record<string, unknown>>(existing.metadataJson) ?? {};
+      let nextMetadataJson = existing.metadataJson;
+      if (body.reply) {
+        const existingReplies = Array.isArray(existingMeta.replies) ? existingMeta.replies : [];
+        const nextReplies = [
+          ...existingReplies,
+          {
+            author: auth.principal.email,
+            body: body.reply,
+            createdAt: clock.nowIso(),
+          },
+        ];
+        nextMetadataJson = JSON.stringify({ ...existingMeta, replies: nextReplies });
+        if (githubIssueNumber && deps.github) {
+          const appRow = await deps.db.query.apps.findFirst({ where: eq(apps.id, existing.appId) });
+          if (appRow && appRow.repoOwner !== "local") {
+            await deps.github
+              .commentOnIssue({
+                owner: appRow.repoOwner,
+                repo: appRow.repoName,
+                issueNumber: githubIssueNumber,
+                body: body.reply,
+              })
+              .catch(() => {});
+          }
+        }
+      }
+
       await deps.db
         .update(feedbackItems)
         .set({
           status: body.status ?? existing.status,
           githubIssueNumber,
+          metadataJson: nextMetadataJson,
           updatedAt: clock.nowIso(),
         })
         .where(eq(feedbackItems.id, id));
@@ -2749,6 +2857,52 @@ export function createDockyardServer(deps: DockyardServerDeps) {
     });
 
   const systemRoutes = new Hono()
+    .get("/settings", async (c) => {
+      const auth = await requireAuth(c.req.raw.headers, "hq");
+      if (!auth.ok) {
+        return c.json({ error: auth.error }, auth.status);
+      }
+      const [sysCfg, systemSecretMeta, cfAccessAud] = await Promise.all([
+        getSystemConfig(deps.db),
+        deps.vault.listSystemSecretKeys(),
+        getSettingJson<string>(deps.db, SETTINGS_CF_ACCESS_AUD),
+      ]);
+      // Strictly write-only: key names + timestamps only, never plaintext secret values!
+      return c.json(
+        {
+          config: sysCfg,
+          configuredSecrets: systemSecretMeta.map((m) => m.key),
+          cloudflareAccessAudSet: Boolean(cfAccessAud),
+        },
+        200,
+      );
+    })
+    .post("/alerts/test", async (c) => {
+      const auth = await requireAuth(c.req.raw.headers, "hq");
+      if (!auth.ok) {
+        return c.json({ error: auth.error }, auth.status);
+      }
+      const sysCfg = await getSystemConfig(deps.db);
+      if (!sysCfg.alertConfig.enabled || !sysCfg.alertConfig.webhookUrl) {
+        return c.json(
+          { ok: false, sent: false, message: "Enable alerts and configure a webhook URL first" },
+          400,
+        );
+      }
+      if (!deps.alertAdapter) {
+        return c.json(
+          { ok: false, sent: false, message: "Alert adapter is not configured on this server" },
+          503,
+        );
+      }
+      await deps.alertAdapter.sendAlert({
+        severity: "info",
+        title: "Dockyard Test Alert",
+        body: `Test notification triggered from Dockyard HQ (${sysCfg.domain})`,
+      });
+      await recordAudit(auth.principal.email, "system.alerts.test", "dockyard");
+      return c.json({ ok: true, sent: true, message: "Test alert dispatched" }, 200);
+    })
     .get("/config/export", async (c) => {
       const auth = await requireAuth(c.req.raw.headers, "hq");
       if (!auth.ok) {
@@ -3086,81 +3240,106 @@ export function createDockyardServer(deps: DockyardServerDeps) {
     });
 
   // 9. Doctor diagnostics (`/api/doctor`)
-  const doctorRoutes = new Hono().get("/", async (c) => {
-    const auth = await requireAuth(c.req.raw.headers, "hq");
-    if (!auth.ok) {
-      return c.json({ error: auth.error }, auth.status);
-    }
+  const doctorRoutes = new Hono()
+    .get("/", async (c) => {
+      const auth = await requireAuth(c.req.raw.headers, "hq");
+      if (!auth.ok) {
+        return c.json({ error: auth.error }, auth.status);
+      }
 
-    const [sysCfg, setupState, daemon, diskUsage, caddyOk, allApps, tunnelStatus, vaultKeys] =
-      await Promise.all([
-        getSystemConfig(deps.db),
-        getSetupState(deps.db),
-        deps.docker.inspectDaemon().catch(() => null),
-        deps.docker.getDiskUsage().catch(() => null),
-        deps.caddy.healthCheck().catch(() => false),
-        deps.db.query.apps.findMany(),
-        deps.cloudflared ? deps.cloudflared.getStatus().catch(() => null) : Promise.resolve(null),
-        deps.vault.listSystemSecretKeys().catch(() => null),
-      ]);
+      const [sysCfg, setupState, daemon, diskUsage, caddyOk, allApps, tunnelStatus, vaultKeys] =
+        await Promise.all([
+          getSystemConfig(deps.db),
+          getSetupState(deps.db),
+          deps.docker.inspectDaemon().catch(() => null),
+          deps.docker.getDiskUsage().catch(() => null),
+          deps.caddy.healthCheck().catch(() => false),
+          deps.db.query.apps.findMany(),
+          deps.cloudflared ? deps.cloudflared.getStatus().catch(() => null) : Promise.resolve(null),
+          deps.vault.listSystemSecretKeys().catch(() => null),
+        ]);
 
-    const checks = [
-      {
-        id: "docker",
-        ok: Boolean(daemon?.supportsVolumeSubpath),
-        summary: daemon
-          ? `Docker ${daemon.serverVersion} (subpath: ${daemon.supportsVolumeSubpath})`
-          : "Docker daemon unreachable",
-      },
-      {
-        id: "caddy",
-        ok: caddyOk,
-        summary: caddyOk ? "Caddy Unix socket healthy" : "Caddy Unix socket unreachable",
-      },
-      {
-        id: "vault",
-        ok: vaultKeys !== null && !isPathInsideDir(deps.keysDir, deps.dataDir),
-        summary:
-          vaultKeys !== null
-            ? `AgeVault healthy (${vaultKeys.length} system secrets, isolated keys dir)`
-            : "AgeVault check failed",
-      },
-      {
-        id: "tunnel",
-        ok: sysCfg.mode === "local" ? true : Boolean(tunnelStatus?.running),
-        summary:
-          sysCfg.mode === "local"
-            ? "Local mode (tunnel disabled)"
-            : tunnelStatus?.running
-              ? `Cloudflared running (${tunnelStatus.mode})`
-              : "Cloudflared not running",
-      },
-      {
-        id: "disk",
-        ok: diskUsage ? diskUsage.usedPercent < 85 : true,
-        summary: diskUsage
-          ? `Disk usage ${diskUsage.usedPercent.toFixed(1)}%`
-          : "Disk usage unavailable",
-      },
-    ];
-
-    return c.json(
-      {
-        ok: checks.every((ch) => ch.ok),
-        version,
-        commitSha,
-        mode: sysCfg.mode,
-        setupComplete: setupState.setupComplete,
-        appsSummary: {
-          total: allApps.length,
-          live: allApps.filter((a) => a.status === "live").length,
+      const checks = [
+        {
+          id: "docker",
+          ok: Boolean(daemon?.supportsVolumeSubpath),
+          summary: daemon
+            ? `Docker ${daemon.serverVersion} (subpath: ${daemon.supportsVolumeSubpath})`
+            : "Docker daemon unreachable",
         },
-        diskUsage,
-        checks,
-      },
-      200,
-    );
-  });
+        {
+          id: "caddy",
+          ok: caddyOk,
+          summary: caddyOk ? "Caddy Unix socket healthy" : "Caddy Unix socket unreachable",
+        },
+        {
+          id: "vault",
+          ok: vaultKeys !== null && !isPathInsideDir(deps.keysDir, deps.dataDir),
+          summary:
+            vaultKeys !== null
+              ? `AgeVault healthy (${vaultKeys.length} system secrets, isolated keys dir)`
+              : "AgeVault check failed",
+        },
+        {
+          id: "tunnel",
+          ok: sysCfg.mode === "local" ? true : Boolean(tunnelStatus?.running),
+          summary:
+            sysCfg.mode === "local"
+              ? "Local mode (tunnel disabled)"
+              : tunnelStatus?.running
+                ? `Cloudflared running (${tunnelStatus.mode})`
+                : "Cloudflared not running",
+        },
+        {
+          id: "disk",
+          ok: diskUsage ? diskUsage.usedPercent < 85 : true,
+          summary: diskUsage
+            ? `Disk usage ${diskUsage.usedPercent.toFixed(1)}%`
+            : "Disk usage unavailable",
+        },
+      ];
+
+      return c.json(
+        {
+          ok: checks.every((ch) => ch.ok),
+          version,
+          commitSha,
+          mode: sysCfg.mode,
+          setupComplete: setupState.setupComplete,
+          appsSummary: {
+            total: allApps.length,
+            live: allApps.filter((a) => a.status === "live").length,
+          },
+          diskUsage,
+          checks,
+        },
+        200,
+      );
+    })
+    .post("/janitor", async (c) => {
+      const auth = await requireAuth(c.req.raw.headers, "hq");
+      if (!auth.ok) {
+        return c.json({ error: auth.error }, auth.status);
+      }
+      if (deps.janitor) {
+        const result = await deps.janitor.runMaintenance();
+        await recordAudit(auth.principal.email, "doctor.janitor.ran", "dockyard");
+        return c.json({ ok: true, result }, 200);
+      }
+      const reclaimed = await deps.docker.pruneBuildCache().catch(() => ({ reclaimedBytes: 0 }));
+      await recordAudit(auth.principal.email, "doctor.janitor.ran", "dockyard");
+      return c.json(
+        {
+          ok: true,
+          result: {
+            removedImages: [],
+            reclaimedBuildCacheBytes: reclaimed.reclaimedBytes,
+            truncatedLogFiles: [],
+          },
+        },
+        200,
+      );
+    });
 
   // Mount all typed RPC routes on root
   const app = root

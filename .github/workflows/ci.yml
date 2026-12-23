@@ -40,3 +40,6 @@ jobs:
 
       - name: Run verify suite
         run: bun run verify
+
+      - name: Build HQ web bundle
+        run: bun run build:hq
