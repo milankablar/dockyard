@@ -2,47 +2,13 @@ import type {
   AppAccessLevel,
   AppAccessSpec,
   AppYaml,
+  DeployGate,
   DockyardMode,
   ErrorCard,
-  PortableConfigSnapshot,
   SystemConfig,
-  WorkflowMode,
 } from "@dockyard/core";
 import type { DockyardApiType } from "@dockyard/engine";
 import { hc } from "hono/client";
-
-const SETUP_TOKEN_STORAGE_KEY = "dockyard_setup_token";
-
-export function getStoredSetupToken(): string {
-  try {
-    return window.sessionStorage.getItem(SETUP_TOKEN_STORAGE_KEY) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-export function setStoredSetupToken(token: string): void {
-  try {
-    const trimmed = token.trim();
-    if (trimmed) {
-      window.sessionStorage.setItem(SETUP_TOKEN_STORAGE_KEY, trimmed);
-    } else {
-      window.sessionStorage.removeItem(SETUP_TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage unavailability
-  }
-}
-
-export function captureSetupTokenFromUrl(): string {
-  const params = new URLSearchParams(window.location.search);
-  const fromQuery = params.get("token")?.trim();
-  if (fromQuery) {
-    setStoredSetupToken(fromQuery);
-    return fromQuery;
-  }
-  return getStoredSetupToken();
-}
 
 export class ApiError extends Error {
   public readonly status: number;
@@ -58,29 +24,19 @@ export class ApiError extends Error {
   }
 }
 
-// Typed Hono RPC client targeting same-origin Dockyard server
+// Typed Hono RPC client targeting same-origin Dockyard server (sends HttpOnly cookies automatically)
 export const rpc = hc<DockyardApiType>("/", {
-  fetch: (input: RequestInfo | URL, init?: RequestInit) => {
-    const headers = new Headers(init?.headers);
-    const setupToken = getStoredSetupToken();
-    if (setupToken && !headers.has("X-Dockyard-Setup-Token")) {
-      headers.set("X-Dockyard-Setup-Token", setupToken);
-    }
-    return fetch(input, { ...init, headers });
-  },
+  fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+    fetch(input, { ...init, credentials: "same-origin" }),
 });
 
 async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
-  const setupToken = getStoredSetupToken();
-  if (setupToken && !headers.has("X-Dockyard-Setup-Token")) {
-    headers.set("X-Dockyard-Setup-Token", setupToken);
-  }
   if (init.body && typeof init.body === "string" && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
 
-  const res = await fetch(path, { ...init, headers });
+  const res = await fetch(path, { ...init, headers, credentials: "same-origin" });
   const text = await res.text();
   let parsed: Record<string, unknown> | null = null;
   if (text) {
@@ -117,6 +73,8 @@ export interface SetupStepsState {
 
 export interface SetupStatusResponse {
   setupComplete: boolean;
+  setupAuthenticated: boolean;
+  recoveryKeyConfirmed: boolean;
   mode: DockyardMode;
   domain: string;
   ownerEmail: string;
@@ -162,7 +120,7 @@ export interface AppSummary {
   repoName: string;
   defaultBranch: string;
   visibility: AppAccessLevel;
-  workflowMode: WorkflowMode;
+  deployGate: DeployGate;
   customDomain: string | null;
   status: string;
   liveSha: string | null;
@@ -173,6 +131,7 @@ export interface AppSummary {
   metrics24h: {
     requests: number;
     status5xx: number;
+    p95Ms: number;
     uptimePercent: number;
   };
   openPentestCount: number;
@@ -243,7 +202,7 @@ export interface AppDetailResponse {
     repoName: string;
     defaultBranch: string;
     visibility: AppAccessLevel;
-    workflowMode: WorkflowMode;
+    deployGate: DeployGate;
     customDomain: string | null;
     status: string;
     liveSha: string | null;
@@ -258,6 +217,8 @@ export interface AppDetailResponse {
   mode: DockyardMode;
   domain: string;
   primaryUrl: string;
+  pentestLlmEnabled: boolean;
+  pentestLlmModel: string | null;
   appYaml: AppYaml | null;
   approvedExposure: AppAccessSpec | null;
   pendingExposure: AppAccessSpec | null;
@@ -267,6 +228,13 @@ export interface AppDetailResponse {
   pentestFindings: PentestFindingRow[];
   backups: BackupRow[];
   groupIds: string[];
+  metrics24h: {
+    requests: number;
+    status5xx: number;
+    errorRatePercent: number;
+    p95Ms: number;
+    uptimePercent: number;
+  };
 }
 
 export interface AddressBookGroup {
@@ -302,36 +270,6 @@ export interface FeedbackItem {
   updatedAt: string;
 }
 
-export interface MetricBucket {
-  appId: string;
-  bucketHour: string;
-  requests: number;
-  status2xx: number;
-  status4xx: number;
-  status5xx: number;
-  latencySumMs: number;
-  p95Ms: number;
-  uptimeChecks: number;
-  uptimeOk: number;
-}
-
-export interface MetricsOverviewResponse {
-  windowDays: number;
-  totals: {
-    requests: number;
-    status2xx: number;
-    status4xx: number;
-    status5xx: number;
-    latencySumMs: number;
-    maxP95Ms: number;
-    uptimeChecks: number;
-    uptimeOk: number;
-    avgLatencyMs: number;
-    uptimePercent: number;
-  };
-  buckets: MetricBucket[];
-}
-
 export interface DoctorCheck {
   id: string;
   ok: boolean;
@@ -365,6 +303,9 @@ export interface SystemSettingsResponse {
   config: SystemConfig;
   configuredSecrets: string[];
   cloudflareAccessAudSet: boolean;
+  recoveryKeyConfirmed: boolean;
+  githubAppSlug: string | null;
+  githubInstallUrl: string | null;
 }
 
 export interface CliTokenSummary {
@@ -418,7 +359,7 @@ export const api = {
     mode: DockyardMode;
     domain?: string;
     ownerEmail: string;
-    defaultWorkflowMode?: WorkflowMode;
+    defaultDeployGate?: DeployGate;
   }) {
     return requestJson<{ ok: boolean; config: SystemConfig; steps: SetupStepsState }>(
       "/api/setup/mode",
@@ -448,7 +389,6 @@ export const api = {
     accountId?: string;
     zoneId?: string;
     tunnelName?: string;
-    accessAud?: string;
   }) {
     return requestJson<{
       ok: boolean;
@@ -469,7 +409,12 @@ export const api = {
     return requestJson("/api/setup/preflight", { method: "POST" });
   },
 
-  completeSetup(): Promise<{ ok: boolean; setupComplete: boolean; completedAt: string }> {
+  completeSetup(): Promise<{
+    ok: boolean;
+    setupComplete: boolean;
+    recoveryKeyConfirmed: boolean;
+    completedAt: string;
+  }> {
     return requestJson("/api/setup/complete", { method: "POST" });
   },
 
@@ -479,11 +424,12 @@ export const api = {
   },
 
   createApp(body: {
+    source?: "starter" | "existing";
     slug: string;
     repoOwner?: string;
     repoName?: string;
     defaultBranch?: string;
-    workflowMode?: WorkflowMode;
+    deployGate?: DeployGate;
     db?: "none" | "sqlite";
     templateId?: "web" | "app";
     archetype?: "game" | "tool" | "website" | "custom";
@@ -497,19 +443,6 @@ export const api = {
     });
   },
 
-  importApp(body: {
-    slug: string;
-    repoOwner: string;
-    repoName: string;
-    defaultBranch?: string;
-    workflowMode?: WorkflowMode;
-  }) {
-    return requestJson<{ ok: boolean; app: AppDetailResponse["app"] }>("/api/apps/import", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-  },
-
   getApp(slug: string): Promise<AppDetailResponse> {
     return requestJson(`/api/apps/${encodeURIComponent(slug)}`);
   },
@@ -517,7 +450,7 @@ export const api = {
   updateApp(
     slug: string,
     body: {
-      workflowMode?: WorkflowMode;
+      deployGate?: DeployGate;
       customDomain?: string | null;
       visibility?: AppAccessLevel;
       publicPaths?: string[];
@@ -553,33 +486,21 @@ export const api = {
   triggerDeploy(
     slug: string,
     body: {
-      kind?: "prod" | "preview";
-      ref?: string;
+      target?: "prod" | "preview";
+      branch?: string;
+      promote?: boolean;
       commitSha?: string;
       exposureApproved?: boolean;
     } = {},
   ) {
     return requestJson<{
       ok: boolean;
-      result: { ok: boolean; deploymentId: string; status: string; errorCard?: ErrorCard };
+      result?: { ok: boolean; deploymentId: string; status: string; errorCard?: ErrorCard };
+      reason?: string;
     }>(`/api/apps/${encodeURIComponent(slug)}/deploy`, {
       method: "POST",
       body: JSON.stringify(body),
     });
-  },
-
-  publishMakerDraft(slug: string) {
-    return requestJson<{ ok: boolean; error?: string }>(
-      `/api/apps/${encodeURIComponent(slug)}/publish`,
-      { method: "POST" },
-    );
-  },
-
-  undoDeploy(slug: string) {
-    return requestJson<{ ok: boolean; errorCard?: ErrorCard }>(
-      `/api/apps/${encodeURIComponent(slug)}/undo`,
-      { method: "POST" },
-    );
   },
 
   rollbackDeploy(slug: string, backupId?: string) {
@@ -639,7 +560,7 @@ export const api = {
     );
   },
 
-  // Time Machine Backups
+  // SQLite Backups
   listBackups(slug: string): Promise<{ backups: BackupRow[] }> {
     return requestJson(`/api/apps/${encodeURIComponent(slug)}/backups`);
   },
@@ -657,11 +578,11 @@ export const api = {
     );
   },
 
-  // Security Audit / Pentest
-  triggerPentest(slug: string, adapter: "builtin" | "remote" = "builtin") {
-    return requestJson<{ ok: boolean; mode: string; runId?: string }>(
+  // Security Scan (Built-in + Optional Kali/LLM)
+  triggerPentest(slug: string) {
+    return requestJson<{ ok: boolean; mode: string }>(
       `/api/apps/${encodeURIComponent(slug)}/pentest`,
-      { method: "POST", body: JSON.stringify({ adapter, trigger: "manual" }) },
+      { method: "POST", body: JSON.stringify({ trigger: "manual" }) },
     );
   },
 
@@ -672,18 +593,7 @@ export const api = {
     );
   },
 
-  // Metrics
-  getMetricsOverview(): Promise<MetricsOverviewResponse> {
-    return requestJson("/api/metrics/overview");
-  },
-
-  getAppMetrics(
-    slug: string,
-  ): Promise<{ slug: string; windowDays: number; buckets: MetricBucket[] }> {
-    return requestJson(`/api/metrics/apps/${encodeURIComponent(slug)}`);
-  },
-
-  // Groups
+  // People / Groups
   listGroups(): Promise<{ groups: AddressBookGroup[] }> {
     return requestJson("/api/groups");
   },
@@ -752,7 +662,7 @@ export const api = {
     );
   },
 
-  // Doctor & System
+  // Operations, System Health & Settings
   getDoctor(): Promise<DoctorResponse> {
     return requestJson("/api/doctor");
   },
@@ -785,17 +695,6 @@ export const api = {
     });
   },
 
-  exportConfig(): Promise<PortableConfigSnapshot> {
-    return requestJson("/api/system/config/export");
-  },
-
-  importConfig(snapshot: unknown) {
-    return requestJson<{ ok: boolean; importedApps: number; importedGroups: number }>(
-      "/api/system/config/import",
-      { method: "POST", body: JSON.stringify(snapshot) },
-    );
-  },
-
   triggerUpgrade(targetImage: string) {
     return requestJson<{ ok: boolean }>("/api/system/upgrade", {
       method: "POST",
@@ -803,14 +702,7 @@ export const api = {
     });
   },
 
-  // CLI Auth
-  approveCliCode(code: string) {
-    return requestJson<{ ok: boolean; tokenId: string }>("/api/cli/auth/approve", {
-      method: "POST",
-      body: JSON.stringify({ code }),
-    });
-  },
-
+  // CLI Tokens
   listCliTokens(): Promise<{ tokens: CliTokenSummary[] }> {
     return requestJson("/api/cli/tokens");
   },
@@ -818,6 +710,13 @@ export const api = {
   revokeCliToken(id: string) {
     return requestJson<{ ok: boolean }>(`/api/cli/tokens/${encodeURIComponent(id)}`, {
       method: "DELETE",
+    });
+  },
+
+  approveCliCode(code: string) {
+    return requestJson<{ ok: boolean; tokenId: string }>("/api/cli/auth/approve", {
+      method: "POST",
+      body: JSON.stringify({ code }),
     });
   },
 };

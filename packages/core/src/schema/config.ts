@@ -1,11 +1,28 @@
 import { z } from "zod";
-import { AppAccessLevelSchema, AppSlugSchema, ENV_VAR_NAME_REGEX } from "./app-yaml.ts";
 
 export const DockyardModeSchema = z.enum(["local", "cloudflare"]);
 export type DockyardMode = z.infer<typeof DockyardModeSchema>;
 
-export const WorkflowModeSchema = z.enum(["maker", "pro"]);
-export type WorkflowMode = z.infer<typeof WorkflowModeSchema>;
+export const DeployGateSchema = z.preprocess(
+  (value) => {
+    if (value === "maker") {
+      return "fast";
+    }
+    if (value === "pro") {
+      return "proper";
+    }
+    return value;
+  },
+  z.enum(["fast", "proper"]),
+);
+export type DeployGate = z.infer<typeof DeployGateSchema>;
+
+export function normalizeDeployGate(value: string | null | undefined): DeployGate {
+  if (value === "proper" || value === "pro") {
+    return "proper";
+  }
+  return "fast";
+}
 
 const HOSTNAME_REGEX =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
@@ -16,10 +33,24 @@ export const HostnameSchema = z
   .toLowerCase()
   .regex(HOSTNAME_REGEX, "Must be a valid hostname or domain name");
 
+const optionalTrimmedString = z.preprocess((value) => {
+  if (typeof value === "string" && value.trim() === "") {
+    return undefined;
+  }
+  return value;
+}, z.string().trim().min(1).optional());
+
+const optionalUrlString = z.preprocess((value) => {
+  if (typeof value === "string" && value.trim() === "") {
+    return undefined;
+  }
+  return value;
+}, z.string().trim().url().optional());
+
 export const BackupConfigSchema = z.object({
   enabled: z.boolean().default(false),
   provider: z.enum(["local", "s3", "r2", "b2", "sftp"]).default("local"),
-  repositoryUrl: z.string().trim().min(1).optional(),
+  repositoryUrl: optionalTrimmedString,
   scheduleCron: z.string().trim().min(1).default("0 3 * * *"),
   retentionDays: z.number().int().min(1).max(3650).default(30),
 });
@@ -28,8 +59,11 @@ export type BackupConfig = z.infer<typeof BackupConfigSchema>;
 export const AlertConfigSchema = z.object({
   enabled: z.boolean().default(false),
   channels: z.array(z.enum(["email", "webhook", "ntfy"])).default([]),
-  webhookUrl: z.string().url().optional(),
-  email: z.string().email().optional(),
+  webhookUrl: optionalUrlString,
+  email: z.preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+    z.string().trim().email().optional(),
+  ),
   notifyOnDeployFailure: z.boolean().default(true),
   notifyOnBackupFailure: z.boolean().default(true),
   notifyOnHighSeverityFinding: z.boolean().default(true),
@@ -38,27 +72,40 @@ export type AlertConfig = z.infer<typeof AlertConfigSchema>;
 
 export const R2ConfigSchema = z.object({
   enabled: z.boolean().default(false),
-  accountId: z.string().trim().min(1).optional(),
-  bucketName: z.string().trim().min(1).optional(),
-  publicBaseUrl: z.string().url().optional(),
+  accountId: optionalTrimmedString,
+  bucketName: optionalTrimmedString,
+  publicBaseUrl: optionalUrlString,
 });
 export type R2Config = z.infer<typeof R2ConfigSchema>;
+
+export const DEFAULT_PENTEST_KALI_IMAGE = "kalilinux/kali-rolling";
+
+export const PentestLlmConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  baseUrl: optionalUrlString,
+  model: optionalTrimmedString,
+  kaliImage: z.preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+    z.string().trim().min(1).default(DEFAULT_PENTEST_KALI_IMAGE),
+  ),
+});
+export type PentestLlmConfig = z.infer<typeof PentestLlmConfigSchema>;
 
 export const SystemConfigSchema = z
   .object({
     mode: DockyardModeSchema.default("local"),
     domain: HostnameSchema.default("localhost"),
     ownerEmail: z.string().trim().toLowerCase().email("ownerEmail must be a valid email address"),
-    defaultWorkflowMode: WorkflowModeSchema.default("maker"),
+    defaultDeployGate: DeployGateSchema.default("fast"),
     lanDirect: z.boolean().default(false),
-    cloudflareTeamDomain: z.string().trim().toLowerCase().min(1).optional(),
-    cloudflareAccountId: z.string().trim().min(1).optional(),
-    cloudflareZoneId: z.string().trim().min(1).optional(),
-    cloudflareTunnelId: z.string().trim().min(1).optional(),
+    cloudflareTeamDomain: optionalTrimmedString.transform((v) => v?.toLowerCase()),
+    cloudflareAccountId: optionalTrimmedString,
+    cloudflareZoneId: optionalTrimmedString,
+    cloudflareTunnelId: optionalTrimmedString,
     backupConfig: BackupConfigSchema.default({}),
     alertConfig: AlertConfigSchema.default({}),
     r2Config: R2ConfigSchema.default({}),
-    remotePentestEnabled: z.boolean().default(false),
+    pentestLlmConfig: PentestLlmConfigSchema.default({}),
   })
   .strict()
   .superRefine((cfg, ctx) => {
@@ -73,65 +120,20 @@ export const SystemConfigSchema = z
 
 export type SystemConfig = z.infer<typeof SystemConfigSchema>;
 
-export const PortableAddressBookGroupSchema = z
-  .object({
-    slug: z
-      .string()
-      .trim()
-      .regex(/^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/),
-    name: z.string().trim().min(1).max(100),
-    emails: z.array(z.string().trim().toLowerCase().email()).default([]),
-  })
-  .strict();
-
-export const PortableAppConfigSchema = z
-  .object({
-    slug: AppSlugSchema,
-    repoOwner: z.string().trim().min(1),
-    repoName: z.string().trim().min(1),
-    defaultBranch: z.string().trim().min(1).default("main"),
-    visibility: AppAccessLevelSchema.default("private"),
-    workflowMode: WorkflowModeSchema.default("maker"),
-    customDomain: HostnameSchema.nullable().default(null),
-    groupSlugs: z.array(z.string().trim().min(1)).default([]),
-    /**
-     * Manifest of secret variable NAMES only — plaintext secret values are
-     * intentionally prohibited in portable IaC config snapshots.
-     */
-    secretKeys: z
-      .array(z.string().trim().regex(ENV_VAR_NAME_REGEX, "Invalid env key name"))
-      .default([]),
-  })
-  .strict();
-
-export const PortableConfigSnapshotSchema = z
-  .object({
-    version: z.literal(1),
-    exportedAt: z.string().datetime(),
-    system: SystemConfigSchema,
-    addressBookGroups: z.array(PortableAddressBookGroupSchema).default([]),
-    apps: z.array(PortableAppConfigSchema).default([]),
-  })
-  .strict();
-
-export type PortableConfigSnapshot = z.infer<typeof PortableConfigSnapshotSchema>;
-
+/**
+ * Parses and normalizes system configuration, seamlessly upgrading legacy
+ * `defaultWorkflowMode` ("maker" | "pro") and stripping deprecated `remotePentestEnabled`
+ * fields stored in existing SQLite databases.
+ */
 export function parseSystemConfig(input: unknown): SystemConfig {
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    const raw = { ...(input as Record<string, unknown>) };
+    if (raw.defaultDeployGate === undefined && raw.defaultWorkflowMode !== undefined) {
+      raw.defaultDeployGate = raw.defaultWorkflowMode;
+    }
+    delete raw.defaultWorkflowMode;
+    delete raw.remotePentestEnabled;
+    return SystemConfigSchema.parse(raw);
+  }
   return SystemConfigSchema.parse(input);
-}
-
-export function createPortableConfigSnapshot(
-  input: Omit<PortableConfigSnapshot, "version" | "exportedAt"> & { exportedAt?: string },
-): PortableConfigSnapshot {
-  return PortableConfigSnapshotSchema.parse({
-    version: 1,
-    exportedAt: input.exportedAt ?? new Date().toISOString(),
-    system: input.system,
-    addressBookGroups: input.addressBookGroups,
-    apps: input.apps,
-  });
-}
-
-export function parsePortableConfigSnapshot(input: unknown): PortableConfigSnapshot {
-  return PortableConfigSnapshotSchema.parse(input);
 }

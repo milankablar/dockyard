@@ -182,6 +182,12 @@ export interface DockerDiskUsage {
   usedPercent: number;
 }
 
+export interface ContainerExecResult {
+  exitCode: number;
+  output: string;
+  timedOut: boolean;
+}
+
 export interface EngineDockerAdapter {
   inspectDaemon(): Promise<DockerDaemonInfo>;
   ensureNetwork(name: string, opts?: EnsureNetworkOptions): Promise<DockerNetworkInfo>;
@@ -194,6 +200,11 @@ export interface EngineDockerAdapter {
     opts: CreateContainerOptions,
   ): Promise<{ containerId: string; name: string }>;
   runEphemeralContainer(opts: RunEphemeralContainerOptions): Promise<EphemeralContainerResult>;
+  execInContainer(
+    containerIdOrName: string,
+    cmd: string[],
+    opts?: { timeoutMs?: number; maxOutputBytes?: number },
+  ): Promise<ContainerExecResult>;
   watchEvents(
     onEvent: (event: DockerContainerEvent) => void | Promise<void>,
   ): DockerEventSubscription;
@@ -1080,6 +1091,86 @@ export class UnixSocketDockerAdapter implements EngineDockerAdapter {
     } finally {
       clearTimeout(timer);
       await this.removeContainer(containerId, true).catch(() => {});
+    }
+  }
+
+  async execInContainer(
+    containerIdOrName: string,
+    cmd: string[],
+    opts: { timeoutMs?: number; maxOutputBytes?: number } = {},
+  ): Promise<ContainerExecResult> {
+    const createRes = await this.apiRequest(
+      `/containers/${encodeURIComponent(containerIdOrName)}/exec`,
+      {
+        method: "POST",
+        contentType: "application/json",
+        body: JSON.stringify({
+          AttachStdout: true,
+          AttachStderr: true,
+          Tty: false,
+          Cmd: cmd,
+        }),
+      },
+    );
+    if (!createRes.ok) {
+      throw new Error(
+        `Docker exec create in "${containerIdOrName}" failed (${createRes.status}): ${await this.readErrorMessage(createRes)}`,
+      );
+    }
+    const created = (await createRes.json()) as { Id?: string };
+    const execId = created.Id;
+    if (!execId) {
+      throw new Error(`Docker exec create in "${containerIdOrName}" returned empty exec ID`);
+    }
+
+    const timeoutMs = opts.timeoutMs ?? 20_000;
+    const maxOutputBytes = opts.maxOutputBytes ?? 16_384;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    try {
+      const startRes = await this.apiRequest(`/exec/${encodeURIComponent(execId)}/start`, {
+        method: "POST",
+        contentType: "application/json",
+        body: JSON.stringify({ Detach: false, Tty: false }),
+        signal: controller.signal,
+      });
+
+      if (!startRes.ok) {
+        throw new Error(
+          `Docker exec start "${execId}" failed (${startRes.status}): ${await this.readErrorMessage(startRes)}`,
+        );
+      }
+
+      const rawBytes = new Uint8Array(await startRes.arrayBuffer());
+      let output = demuxDockerLogs(rawBytes);
+      if (output.length > maxOutputBytes) {
+        output = `${output.slice(0, maxOutputBytes)}\n...[truncated]`;
+      }
+
+      const inspectRes = await this.apiRequest(`/exec/${encodeURIComponent(execId)}/json`);
+      let exitCode = 0;
+      if (inspectRes.ok) {
+        const inspectData = (await inspectRes.json()) as { ExitCode?: number | null };
+        exitCode = typeof inspectData.ExitCode === "number" ? inspectData.ExitCode : 0;
+      }
+
+      return { exitCode, output, timedOut: false };
+    } catch (error) {
+      if (timedOut) {
+        return {
+          exitCode: 124,
+          output: `Command timed out after ${timeoutMs}ms`,
+          timedOut: true,
+        };
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

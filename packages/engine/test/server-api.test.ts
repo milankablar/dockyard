@@ -332,19 +332,47 @@ describe("Typed Hono RPC Server API", () => {
       expect(inboxData.feedback).toHaveLength(1);
       expect(inboxData.feedback[0]?.title).toContain("Fix spacing");
 
-      // 8. Config IaC Export (secret names ONLY!) & Import + Doctor + CLI auth flow
+      // 8. Verify removed legacy endpoints return 404 + Doctor + CLI auth flow
       const exportRes = await app.request("/api/system/config/export");
-      expect(exportRes.status).toBe(200);
-      const exportText = await exportRes.text();
-      expect(exportText).toContain("API_SECRET");
-      expect(exportText).not.toContain(secretVal);
-
+      expect(exportRes.status).toBe(404);
       const importRes = await app.request("/api/system/config/import", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: exportText,
+        body: "{}",
       });
-      expect(importRes.status).toBe(200);
+      expect(importRes.status).toBe(404);
+      const remotePentestRes = await app.request("/api/pentest/jobs/next");
+      expect(remotePentestRes.status).toBe(404);
+      const legacyPublishRes = await app.request("/api/apps/notes/publish", { method: "POST" });
+      expect(legacyPublishRes.status).toBe(404);
+      const legacyUndoRes = await app.request("/api/apps/notes/undo", { method: "POST" });
+      expect(legacyUndoRes.status).toBe(404);
+      const legacyImportRes = await app.request("/api/apps/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      expect(legacyImportRes.status).toBe(404);
+
+      // Unified POST /api/apps with source: "existing"
+      const connectExistingRes = await app.request("/api/apps", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source: "existing",
+          slug: "imported-repo",
+          repoOwner: "milan",
+          repoName: "existing-tool",
+          deployGate: "proper",
+        }),
+      });
+      expect(connectExistingRes.status).toBe(201);
+      const connectExistingBody = (await connectExistingRes.json()) as {
+        app: { slug: string; deployGate: string; visibility: string };
+      };
+      expect(connectExistingBody.app.slug).toBe("imported-repo");
+      expect(connectExistingBody.app.deployGate).toBe("proper");
+      expect(connectExistingBody.app.visibility).toBe("private");
 
       const docRes = await app.request("/api/doctor");
       expect(docRes.status).toBe(200);
@@ -1441,6 +1469,185 @@ describe("Typed Hono RPC Server API", () => {
       expect(await verifySetupToken(dbHandle.db, clock, forcedReset.token)).toBe(true);
       // Prior setup token was invalidated
       expect(await verifySetupToken(dbHandle.db, clock, emptyReset.token)).toBe(false);
+
+      dbHandle.close();
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("authenticates Setup via HttpOnly dockyard_setup cookie (302 stripping ?token=) and Cloudflare Access owner JWT, with non-blocking Recovery Key", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "dockyard-setup-auth-"));
+    try {
+      const dataDir = join(tempRoot, "data");
+      const keysDir = join(tempRoot, "keys");
+      const dbHandle = openDatabase(join(dataDir, "factory.db"));
+      const vault = new AgeVault({
+        vaultPath: join(dataDir, "secrets.enc"),
+        masterKeyPath: join(keysDir, "master.key"),
+      });
+      await vault.ensureInitialized();
+
+      const keyPair = await generateTestRsaKeyPair("kid-setup-1");
+      const clock = new FakeClock("2026-12-23T12:00:00.000Z");
+      const minted = await mintSetupToken(dbHandle.db, clock, 60);
+
+      const docker = new FakeDockerAdapter();
+      const caddy = new FakeCaddyAdapter();
+      const deployEngine = new DeployEngine({
+        db: dbHandle.db,
+        vault,
+        docker,
+        caddy,
+        clock,
+        config: { mode: "local", domain: "localhost", dataDir },
+      });
+
+      const { app } = createDockyardServer({
+        db: dbHandle.db,
+        vault,
+        docker,
+        caddy,
+        deployEngine,
+        clock,
+        dataDir,
+        keysDir,
+        jwksOverride: { keys: [keyPair.jwk] },
+      });
+
+      // 1. Unauthenticated /api/setup/status reports setupAuthenticated: false
+      const unauthStatus = await app.request("/api/setup/status");
+      expect(unauthStatus.status).toBe(200);
+      const unauthData = (await unauthStatus.json()) as {
+        setupAuthenticated: boolean;
+        recoveryKeyConfirmed: boolean;
+      };
+      expect(unauthData.setupAuthenticated).toBe(false);
+      expect(unauthData.recoveryKeyConfirmed).toBe(false);
+
+      // 2. GET /setup?token=<valid>&step=2 sets HttpOnly dockyard_setup cookie and 302s stripping token
+      const redirectRes = await app.request(`/setup?token=${minted.token}&step=2`, {
+        headers: { "X-Forwarded-Proto": "https" },
+      });
+      expect(redirectRes.status).toBe(302);
+      expect(redirectRes.headers.get("location")).toBe("/setup?step=2");
+      const setCookie = redirectRes.headers.get("set-cookie") ?? "";
+      expect(setCookie).toContain(`dockyard_setup=${minted.token}`);
+      expect(setCookie).toContain("HttpOnly");
+      expect(setCookie).toContain("SameSite=Lax");
+      expect(setCookie).toContain("Secure");
+
+      // 3. Using the cookie authenticates /api/setup/status and /api/setup/mode
+      const cookieHeader = `dockyard_setup=${minted.token}`;
+      const authedStatus = await app.request("/api/setup/status", {
+        headers: { Cookie: cookieHeader },
+      });
+      const authedData = (await authedStatus.json()) as { setupAuthenticated: boolean };
+      expect(authedData.setupAuthenticated).toBe(true);
+
+      const modeRes = await app.request("/api/setup/mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+        body: JSON.stringify({
+          mode: "cloudflare",
+          domain: "example.com",
+          ownerEmail: "owner@example.com",
+        }),
+      });
+      expect(modeRes.status).toBe(200);
+
+      // Configure Cloudflare teamDomain + AUD as Cloudflare connect would
+      const nowIso = clock.nowIso();
+      await setSettingJson(
+        dbHandle.db,
+        SETTINGS_SYSTEM_CONFIG,
+        {
+          mode: "cloudflare",
+          domain: "example.com",
+          ownerEmail: "owner@example.com",
+          cloudflareTeamDomain: "myteam",
+        },
+        nowIso,
+      );
+      await setSettingJson(dbHandle.db, SETTINGS_CF_ACCESS_AUD, "aud-setup-hq", nowIso);
+
+      // 4. Cloudflare Access RS256 owner JWT authenticates ALL /api/setup/* endpoints with NO token/cookie!
+      const ownerJwt = await signTestCfAccessJwt({
+        privateKey: keyPair.privateKey,
+        kid: keyPair.kid,
+        payload: {
+          iss: "https://myteam.cloudflareaccess.com",
+          aud: ["aud-setup-hq"],
+          email: "owner@example.com",
+          exp: clock.nowSeconds() + 3600,
+          iat: clock.nowSeconds(),
+        },
+      });
+
+      const jwtStatus = await app.request("/api/setup/status", {
+        headers: { "Cf-Access-Jwt-Assertion": ownerJwt },
+      });
+      expect(((await jwtStatus.json()) as { setupAuthenticated: boolean }).setupAuthenticated).toBe(
+        true,
+      );
+
+      // Non-owner JWT is rejected with 403
+      const strangerJwt = await signTestCfAccessJwt({
+        privateKey: keyPair.privateKey,
+        kid: keyPair.kid,
+        payload: {
+          iss: "https://myteam.cloudflareaccess.com",
+          aud: ["aud-setup-hq"],
+          email: "stranger@example.com",
+          exp: clock.nowSeconds() + 3600,
+          iat: clock.nowSeconds(),
+        },
+      });
+      const strangerComplete = await app.request("/api/setup/complete", {
+        method: "POST",
+        headers: { "Cf-Access-Jwt-Assertion": strangerJwt },
+      });
+      expect(strangerComplete.status).toBe(403);
+
+      // 5. POST /api/setup/complete succeeds WITHOUT blocking on recoveryKeyConfirmed!
+      const completeRes = await app.request("/api/setup/complete", {
+        method: "POST",
+        headers: { "Cf-Access-Jwt-Assertion": ownerJwt },
+      });
+      expect(completeRes.status).toBe(200);
+      const completeBody = (await completeRes.json()) as {
+        setupComplete: boolean;
+        recoveryKeyConfirmed: boolean;
+      };
+      expect(completeBody.setupComplete).toBe(true);
+      expect(completeBody.recoveryKeyConfirmed).toBe(false);
+
+      // 6. After setup completes, authenticated HQ owner can STILL retrieve recovery key once,
+      // confirm it, and get 410 Gone permanently thereafter!
+      const settingsRes = await app.request("/api/system/settings", {
+        headers: { "Cf-Access-Jwt-Assertion": ownerJwt },
+      });
+      expect(
+        ((await settingsRes.json()) as { recoveryKeyConfirmed: boolean }).recoveryKeyConfirmed,
+      ).toBe(false);
+
+      const getKeyRes = await app.request("/api/setup/recovery-key", {
+        headers: { "Cf-Access-Jwt-Assertion": ownerJwt },
+      });
+      expect(getKeyRes.status).toBe(200);
+      const keyData = (await getKeyRes.json()) as { recoveryKey: string };
+      expect(keyData.recoveryKey).toStartWith("AGE-SECRET-KEY-1");
+
+      const confirmRes = await app.request("/api/setup/recovery-key/confirm", {
+        method: "POST",
+        headers: { "Cf-Access-Jwt-Assertion": ownerJwt },
+      });
+      expect(confirmRes.status).toBe(200);
+
+      const sealedRes = await app.request("/api/setup/recovery-key", {
+        headers: { "Cf-Access-Jwt-Assertion": ownerJwt },
+      });
+      expect(sealedRes.status).toBe(410);
 
       dbHandle.close();
     } finally {

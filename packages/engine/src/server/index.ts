@@ -7,7 +7,7 @@ import { UnixSocketCaddyAdapter } from "../adapters/caddy.ts";
 import { RealCloudflareAdapter } from "../adapters/cloudflare.ts";
 import { type EngineDockerAdapter, UnixSocketDockerAdapter } from "../adapters/docker.ts";
 import { RealGitHubAdapter } from "../adapters/github.ts";
-import { PentestOrchestrator, RemotePentestAdapter } from "../adapters/pentest.ts";
+import { PentestOrchestrator } from "../adapters/pentest.ts";
 import { CLOUDFLARE_TUNNEL_TOKEN_VAULT_KEY, CloudflaredManager } from "../runtime/cloudflared.ts";
 import { createSystemClock } from "../runtime/defaults.ts";
 import { DeployEngine } from "../runtime/deploy-machine.ts";
@@ -376,15 +376,10 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
   const pentestOrchestrator = new PentestOrchestrator({
     db: dbHandle.db,
     docker,
+    vault,
     github,
     clock,
     selfContainerId,
-  });
-
-  const remotePentest = new RemotePentestAdapter({
-    db: dbHandle.db,
-    github,
-    clock,
   });
 
   const restic = new ResticBackupAdapter({
@@ -447,7 +442,6 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
     cloudflared,
     githubSync,
     pentestOrchestrator,
-    remotePentest,
     restic,
     selfUpgrader,
     metricsCollector,

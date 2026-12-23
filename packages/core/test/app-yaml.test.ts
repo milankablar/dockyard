@@ -1,11 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import {
   AppYamlValidationError,
-  createPortableConfigSnapshot,
+  DEFAULT_PENTEST_KALI_IMAGE,
+  DeployGateSchema,
   isValidAppSlug,
+  normalizeDeployGate,
   parseAppYaml,
   parseMemoryBytes,
-  parsePortableConfigSnapshot,
   parseSystemConfig,
   RESERVED_APP_SLUGS,
   safeParseAppYaml,
@@ -134,15 +135,42 @@ env:
   });
 });
 
-describe("system config & portable snapshot schemas", () => {
-  it("validates local and cloudflare modes and enforces public domain in cloudflare mode", () => {
+describe("system config & deploy gate schemas", () => {
+  it("validates local and cloudflare modes and normalizes legacy maker/pro values", () => {
     const local = parseSystemConfig({
       mode: "local",
       ownerEmail: "Owner@Example.com",
     });
     expect(local.domain).toBe("localhost");
     expect(local.ownerEmail).toBe("owner@example.com");
-    expect(local.defaultWorkflowMode).toBe("maker");
+    expect(local.defaultDeployGate).toBe("fast");
+    expect(local.pentestLlmConfig).toEqual({
+      enabled: false,
+      kaliImage: DEFAULT_PENTEST_KALI_IMAGE,
+    });
+
+    // Legacy DB rows storing defaultWorkflowMode ("maker" | "pro") and remotePentestEnabled upgrade seamlessly
+    const migratedMaker = parseSystemConfig({
+      mode: "local",
+      ownerEmail: "owner@example.com",
+      defaultWorkflowMode: "maker",
+      remotePentestEnabled: true,
+    });
+    expect(migratedMaker.defaultDeployGate).toBe("fast");
+
+    const migratedPro = parseSystemConfig({
+      mode: "local",
+      ownerEmail: "owner@example.com",
+      defaultWorkflowMode: "pro",
+    });
+    expect(migratedPro.defaultDeployGate).toBe("proper");
+
+    expect(DeployGateSchema.parse("maker")).toBe("fast");
+    expect(DeployGateSchema.parse("pro")).toBe("proper");
+    expect(normalizeDeployGate("maker")).toBe("fast");
+    expect(normalizeDeployGate("pro")).toBe("proper");
+    expect(normalizeDeployGate("proper")).toBe("proper");
+    expect(normalizeDeployGate(undefined)).toBe("fast");
 
     expect(() =>
       parseSystemConfig({
@@ -157,48 +185,19 @@ describe("system config & portable snapshot schemas", () => {
       domain: "apps.example.com",
       ownerEmail: "owner@example.com",
       lanDirect: true,
+      pentestLlmConfig: {
+        enabled: true,
+        baseUrl: "http://192.168.3.20:11434/v1",
+        model: "qwen3-coder",
+      },
     });
     expect(cf.mode).toBe("cloudflare");
     expect(cf.lanDirect).toBe(true);
-  });
-
-  it("creates and validates portable IaC snapshots while rejecting unknown secret fields", () => {
-    const snapshot = createPortableConfigSnapshot({
-      exportedAt: "2026-12-23T19:00:00.000Z",
-      system: parseSystemConfig({
-        mode: "cloudflare",
-        domain: "factory.example.com",
-        ownerEmail: "milan@example.com",
-      }),
-      addressBookGroups: [{ slug: "family", name: "Family", emails: ["alice@example.com"] }],
-      apps: [
-        {
-          slug: "budget",
-          repoOwner: "milankablar",
-          repoName: "budget-app",
-          defaultBranch: "main",
-          visibility: "gated",
-          workflowMode: "maker",
-          customDomain: null,
-          groupSlugs: ["family"],
-          secretKeys: ["SESSION_SECRET"],
-        },
-      ],
+    expect(cf.pentestLlmConfig).toEqual({
+      enabled: true,
+      baseUrl: "http://192.168.3.20:11434/v1",
+      model: "qwen3-coder",
+      kaliImage: DEFAULT_PENTEST_KALI_IMAGE,
     });
-
-    expect(parsePortableConfigSnapshot(snapshot)).toEqual(snapshot);
-
-    // Strict schema rejects any attempt to embed plaintext secret values
-    expect(() =>
-      parsePortableConfigSnapshot({
-        ...snapshot,
-        apps: [
-          {
-            ...snapshot.apps[0],
-            secrets: { SESSION_SECRET: "plaintext-not-allowed" },
-          },
-        ],
-      }),
-    ).toThrow();
   });
 });

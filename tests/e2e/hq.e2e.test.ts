@@ -31,7 +31,7 @@ function createErrorCollectors() {
   return { consoleErrors, pageErrors };
 }
 
-describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
+describe("Dockyard HQ Web App & PWA — Streamlined Playwright E2E", () => {
   let tempRoot = "";
   let dataDir = "";
   let keysDir = "";
@@ -83,7 +83,7 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
       },
     });
 
-    const minted = await mintSetupToken(dbHandle.db, clock, 30);
+    const minted = await mintSetupToken(dbHandle.db, clock, 60);
     setupToken = minted.token;
 
     const { app } = createDockyardServer({
@@ -124,7 +124,7 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
     }
   });
 
-  it("1. Setup Wizard E2E: redirects to /setup?token=..., displays & seals recovery key (410), selects Maker Mode, and creates pixel-arcade", async () => {
+  it("1. Cookie Setup Auth, 1-Click Local Finish & Non-Blocking Recovery Key Banner Sealing (410)", async () => {
     if (!browser) {
       throw new Error("Browser not initialized");
     }
@@ -139,52 +139,61 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
     try {
-      // Visiting `/` before setup auto-redirects to `/setup?token=...`
-      await page.goto(`${baseUrl}/?token=${setupToken}`);
-      await page.waitForURL(/\/setup/);
+      // Unauthenticated visit renders clean Setup Locked card with ZERO floating dks_... input!
+      await page.goto(`${baseUrl}/setup`);
+      await page.getByTestId("setup-locked-card").waitFor({ state: "visible" });
+      expect(await page.locator('input[placeholder*="dks_"]').count()).toBe(0);
 
-      // Step 1: Pick Local Mode & continue
+      // Visiting /?token=<valid> sets HttpOnly dockyard_setup cookie and 302s to /setup stripping token!
+      await page.goto(`${baseUrl}/?token=${setupToken}`);
+      await page.waitForURL(`${baseUrl}/setup`);
+      expect(page.url()).not.toContain(setupToken);
+
+      // Step 1: Pick Local Mode & Finish Local Setup -> auto-runs health checks & lands in HQ Dashboard!
       await page.getByTestId("setup-mode-local").click();
       await page.getByTestId("setup-step1-next").click();
+      await page.waitForURL(`${baseUrl}/`);
 
-      // Step 3 (Step 2 skipped in Local Mode): Recovery key displayed once
+      // Non-blocking Recovery Key banner appears in HQ Layout
+      await page.getByTestId("recovery-key-banner").waitFor({ state: "visible" });
+      await page.getByTestId("open-recovery-key-modal").click();
       const keyLocator = page.getByTestId("recovery-key-value");
       await keyLocator.waitFor({ state: "visible" });
       const recoveryKeyText = (await keyLocator.textContent())?.trim() ?? "";
       expect(recoveryKeyText).toStartWith("AGE-SECRET-KEY-1");
 
-      // Pick Maker Mode, confirm recovery key, and advance to Step 4
-      await page.getByTestId("setup-workflow-maker").click();
-      await page.getByTestId("recovery-key-checkbox").check();
-      await page.getByTestId("setup-step3-next").click();
-      await page.getByTestId("setup-first-app-input").waitFor({ state: "visible" });
+      // Confirm saving -> banner disappears and key is permanently sealed (410 Gone)
+      await page.getByTestId("confirm-recovery-key-button").click();
+      await page.getByTestId("recovery-key-banner").waitFor({ state: "hidden" });
 
-      // Verify server strictly returns 410 Gone on re-fetch of recovery key!
-      const refetchRes = await fetch(`${baseUrl}/api/setup/recovery-key`, {
-        headers: { "X-Dockyard-Setup-Token": setupToken },
-      });
+      const refetchRes = await fetch(`${baseUrl}/api/setup/recovery-key`);
       expect(refetchRes.status).toBe(410);
-      const refetchBody = await refetchRes.text();
-      expect(refetchBody).not.toContain(recoveryKeyText);
+      expect(await refetchRes.text()).not.toContain(recoveryKeyText);
 
-      // Reloading /setup renders confirmed state without re-exposing the key!
-      await page.reload();
-      await page.getByTestId("recovery-key-confirmed-banner").waitFor({ state: "visible" });
-      expect(await page.content()).not.toContain(recoveryKeyText);
+      // Create first app `pixel-arcade` via unified AddAppModal (New from Starter)
+      await page.getByTestId("add-app-button").click();
+      await page.getByTestId("new-app-slug-input").fill("pixel-arcade");
+      await page.getByTestId("add-app-submit").click();
+      await page.getByTestId("add-app-done").waitFor({ state: "visible" });
+      await page.getByTestId("add-app-done").click();
 
-      // Advance back to Step 4 and create first app `pixel-arcade`
-      await page.getByTestId("setup-step3-next").click();
-      await page.getByTestId("setup-first-app-input").fill("pixel-arcade");
-      await page.getByTestId("setup-finish-create").click();
-
-      // Verify instant CLI command and open Dashboard
-      await page.getByTestId("setup-open-dashboard").waitFor({ state: "visible" });
-      expect(await page.textContent("body")).toContain("dockyard clone pixel-arcade");
-      await page.getByTestId("setup-open-dashboard").click();
-
-      // Lands on `/` with `pixel-arcade` visible
-      await page.waitForURL(`${baseUrl}/`);
       await page.getByTestId("app-card-pixel-arcade").waitFor({ state: "visible" });
+
+      // Also test Connect Existing Repo tab in the same unified AddAppModal
+      await page.getByTestId("add-app-button").click();
+      await page.getByTestId("add-tab-existing").click();
+      await page.getByTestId("existing-repo-input").fill("milan/existing-tool");
+      await page.getByTestId("deploy-gate-proper").click();
+      await page.getByTestId("add-app-submit").click();
+      await page.waitForURL(/\/apps\/existing-tool/);
+
+      // Verify Dashboard shows NO Maker / Pro badges
+      await page.goto(`${baseUrl}/`);
+      await page.getByTestId("app-card-pixel-arcade").waitFor({ state: "visible" });
+      await page.getByTestId("app-card-existing-tool").waitFor({ state: "visible" });
+      const bodyText = (await page.textContent("body")) ?? "";
+      expect(bodyText).not.toContain("Maker");
+      expect(bodyText).not.toContain("Pro Mode");
 
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);
@@ -193,7 +202,7 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
     }
   });
 
-  it("2. Maker Error Card & Write-Only Env Vars E2E: surfaces missing OPENAI_API_KEY, saves secret write-only (never in API/DOM), and retries to live", async () => {
+  it("2. Identical 4-Button Header in Fast & Proper, Error Card, and Write-Only Env Vars", async () => {
     if (!browser || !dbHandle || !deployEngine) {
       throw new Error("Server or browser not initialized");
     }
@@ -210,9 +219,7 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
     });
     writeFileSync(join(workspaceDir, "app.yaml"), updatedYaml, "utf8");
     const appRow = dbHandle.sqlite
-      .query<{ id: string; live_sha: string | null }, [string]>(
-        "SELECT id, live_sha FROM apps WHERE slug = ?",
-      )
+      .query<{ id: string }, [string]>("SELECT id FROM apps WHERE slug = ?")
       .get("pixel-arcade");
     expect(appRow).toBeTruthy();
     if (appRow) {
@@ -254,19 +261,32 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
     try {
       await page.goto(`${baseUrl}/apps/pixel-arcade`);
 
-      // Verify Maker Error Card renders with plain-English message + Copy Error for AI
-      const errorCard = page.getByTestId("maker-error-card");
+      // Verify 4 identical header actions on Fast gate app
+      const fastBarText = (await page.getByTestId("app-action-bar").textContent()) ?? "";
+      expect(fastBarText).toContain("Open Live");
+      expect(fastBarText).toContain("Preview");
+      expect(fastBarText).toContain("Deploy");
+      expect(fastBarText).toContain("Rollback");
+
+      // Verify exactly 4 tabs exist
+      expect(await page.locator('[role="tab"]').count()).toBe(4);
+
+      // Verify plain-English Error Card renders + Copy for AI
+      const errorCard = page.getByTestId("error-card");
       await errorCard.waitFor({ state: "visible" });
       const cardText = (await errorCard.textContent()) ?? "";
       expect(cardText).toContain("Missing required environment variables");
       expect(cardText).toContain("OPENAI_API_KEY");
-      expect(cardText).toContain("Copy Error for AI");
+      expect(cardText).toContain("Copy for AI");
 
-      // Jump directly to Env Vars via the suggested action button
+      // Jump directly to Settings tab via Add Env Vars button
       await page.getByTestId("error-card-fix-env").click();
       await page.getByTestId("env-key-input").waitFor({ state: "visible" });
 
-      // Intercept PUT /api/apps/pixel-arcade/env/OPENAI_API_KEY response to assert zero plaintext echo
+      // Stateless app should NOT render SQLite Backups section
+      expect(await page.getByTestId("sqlite-backups-section").count()).toBe(0);
+
+      // Intercept PUT /api/apps/pixel-arcade/env/OPENAI_API_KEY to assert zero plaintext echo
       const putPromise = page.waitForResponse(
         (res) =>
           res.url().includes("/api/apps/pixel-arcade/env/OPENAI_API_KEY") &&
@@ -275,29 +295,31 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
 
       await page.getByTestId("env-key-input").fill("OPENAI_API_KEY");
       await page.getByTestId("env-value-input").fill(testSecretValue);
-      // Save & Retry Deploy checkbox is checked by default
       await page.getByTestId("env-save-button").click();
 
       const putRes = await putPromise;
       expect(putRes.status()).toBe(200);
-      const putText = await putRes.text();
-      expect(putText).not.toContain(testSecretValue);
+      expect(await putRes.text()).not.toContain(testSecretValue);
 
-      // Verify GET /api/apps/pixel-arcade/env also never returns plaintext
       const listEnvRes = await fetch(`${baseUrl}/api/apps/pixel-arcade/env`);
       const listEnvText = await listEnvRes.text();
       expect(listEnvText).toContain("OPENAI_API_KEY");
       expect(listEnvText).toContain("sha256:");
       expect(listEnvText).not.toContain(testSecretValue);
 
-      // Verify DOM never contains the plaintext secret value and shows the stored key
       await page.getByText("sha256:").first().waitFor({ state: "visible" });
       expect(await page.content()).not.toContain(testSecretValue);
 
-      // Jump back to Overview and confirm app turned live (no error card!)
+      // Toggle Deploy Gate to Proper -> verify header action bar remains 100% identical!
+      await page.getByTestId("gate-option-proper").click();
+      await page.getByText("Deploy gate switched to Proper.").waitFor({ state: "visible" });
+      const properBarText = (await page.getByTestId("app-action-bar").textContent()) ?? "";
+      expect(properBarText).toBe(fastBarText);
+
+      // Switch back to Overview and confirm app turned live (no error card!)
       await page.getByTestId("tab-overview").click();
       await page.getByText("live").first().waitFor({ state: "visible" });
-      expect(await page.getByTestId("maker-error-card").count()).toBe(0);
+      expect(await page.getByTestId("error-card").count()).toBe(0);
 
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);
@@ -306,12 +328,11 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
     }
   });
 
-  it("3. Address Book, Gated Sharing & Pre-Public Pentest Gate E2E: blocks public on open high finding, then passes after suppression", async () => {
+  it("3. People, Access & Security Tab, and Pre-Public Gate E2E", async () => {
     if (!browser || !dbHandle || !clock) {
       throw new Error("Server or browser not initialized");
     }
 
-    // Seed a completed pentest run with an open `high` severity finding on pixel-arcade
     const appRow = dbHandle.sqlite
       .query<{ id: string; live_sha: string | null }, [string]>(
         "SELECT id, live_sha FROM apps WHERE slug = ?",
@@ -358,7 +379,6 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
     const { consoleErrors, pageErrors } = createErrorCollectors();
     page.on("console", (msg) => {
       if (msg.type() === "error") {
-        // Ignore Chromium's network status log for our intentional 412 Pre-Public Gate block test
         if (msg.text().includes("status of 412")) {
           return;
         }
@@ -368,7 +388,7 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
     try {
-      // 1. Create `family` group in Address Book (`/groups`)
+      // 1. Create `family` group in People (`/groups`)
       await page.goto(`${baseUrl}/groups`);
       await page.getByTestId("new-group-button").click();
       await page.getByTestId("group-name-input").fill("Family");
@@ -378,13 +398,13 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
       await page.getByTestId("group-save-button").click();
       await page.getByTestId("group-card-family").waitFor({ state: "visible" });
 
-      // 2. Assign `family` to pixel-arcade as Gated
+      // 2. Open Access & Security tab on pixel-arcade and bind `family`
       await page.goto(`${baseUrl}/apps/pixel-arcade`);
-      await page.getByTestId("tab-sharing").click();
+      await page.getByTestId("tab-access").click();
       await page.getByTestId("visibility-gated").click();
       await page.getByText("Visibility updated to gated.").waitFor({ state: "visible" });
       await page.getByTestId("group-toggle-family").click();
-      await page.getByText("Address Book sharing groups updated.").waitFor({ state: "visible" });
+      await page.getByText("People sharing groups updated.").waitFor({ state: "visible" });
 
       // 3. Attempt switching to Public while open `high` finding exists -> blocked by Pre-Public Gate!
       await page.getByTestId("visibility-public").click();
@@ -392,7 +412,7 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
       await gateModal.waitFor({ state: "visible" });
       expect((await gateModal.textContent()) ?? "").toContain("Unvalidated open redirect");
 
-      // Jump to Security Audit tab & suppress finding with reason
+      // Dismiss modal to review findings right on the Access & Security tab & suppress finding
       await page.getByTestId("gate-jump-security").click();
       await page.getByTestId(`suppress-finding-${findingId}`).click();
       await page
@@ -401,11 +421,8 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
       await page.getByTestId("confirm-suppress-button").click();
       await page.getByText("Finding suppressed with audit reason.").waitFor({ state: "visible" });
 
-      // Mark latest run passed (simulating verified commit state after suppression)
+      // Mark latest run passed and flip to Public -> succeeds!
       dbHandle.sqlite.query("UPDATE pentest_runs SET status = ? WHERE id = ?").run("passed", runId);
-
-      // 4. Switch to Public again -> succeeds!
-      await page.getByTestId("tab-sharing").click();
       await page.getByTestId("visibility-public").click();
       await page.getByText("Visibility updated to public.").waitFor({ state: "visible" });
 
@@ -416,16 +433,16 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
     }
   });
 
-  it("4. SQLite Time Machine E2E: takes snapshot on a db:sqlite app, displays backup, and restores cleanly", async () => {
+  it("4. SQLite Backups / Time Machine in Settings Tab E2E", async () => {
     if (!browser) {
       throw new Error("Browser not initialized");
     }
 
-    // Create a db:sqlite app via API and seed a real SQLite WAL database in its /data dir
     const createRes = await fetch(`${baseUrl}/api/apps`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        source: "starter",
         slug: "notes-sqlite",
         db: "sqlite",
         templateId: "app",
@@ -456,24 +473,21 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
 
     try {
       await page.goto(`${baseUrl}/apps/notes-sqlite`);
-      await page.getByTestId("tab-backups").click();
+      await page.getByTestId("tab-settings").click();
+      await page.getByTestId("sqlite-backups-section").waitFor({ state: "visible" });
 
-      // Take Snapshot Now
       await page.getByTestId("take-snapshot-button").click();
       await page.getByText("SQLite snapshot created and verified.").waitFor({ state: "visible" });
       await page.getByText("quick_check OK").first().waitFor({ state: "visible" });
 
-      // Mutate SQLite DB on disk to verify restore really rolls back data
       const mutatedDb = new Database(sqlitePath);
       mutatedDb.exec("DELETE FROM notes; INSERT INTO notes (body) VALUES ('corrupted-v2');");
       mutatedDb.close();
 
-      // Click Restore + confirm dialog
       await page.locator("[data-testid^='restore-backup-']").first().click();
       await page.getByTestId("confirm-restore-button").click();
       await page.getByText(/Restored SQLite backup/).waitFor({ state: "visible" });
 
-      // Verify SQLite file was restored back to `snapshot-v1`
       const checkDb = new Database(sqlitePath, { readonly: true });
       const rows = checkDb.query<{ body: string }, []>("SELECT body FROM notes").all();
       checkDb.close();
@@ -486,12 +500,11 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
     }
   });
 
-  it("5. Feedback Inbox, Doctor & Mobile Viewport (390×844) E2E: submits/updates feedback, verifies Doctor checks, and checks mobile nav/layout with zero errors", async () => {
+  it("5. Feedback, 3-Section Settings (/doctor redirect -> #health), and Mobile Viewport (390×844) E2E", async () => {
     if (!browser) {
       throw new Error("Browser not initialized");
     }
 
-    // Desktop feedback + doctor
     const desktopCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const desktopPage = await desktopCtx.newPage();
     const desktopErrs = createErrorCollectors();
@@ -510,28 +523,28 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
         .getByTestId("feedback-body-input")
         .fill("Align score numbers in monospace on desktop and mobile.");
       await desktopPage.getByTestId("feedback-submit-button").click();
-
       await desktopPage.getByText("Polish high-score table").waitFor({ state: "visible" });
 
-      // Update status to `in_progress`
       await desktopPage
         .locator("[data-testid^='feedback-status-']")
         .first()
         .selectOption("in_progress");
       await desktopPage.getByText("Feedback marked as in progress.").waitFor({ state: "visible" });
 
-      // Open Doctor and verify live system checks render cleanly
+      // Legacy /doctor redirects cleanly to /settings#health with all 3 Settings sections visible
       await desktopPage.goto(`${baseUrl}/doctor`);
-      const checksGrid = desktopPage.getByTestId("doctor-checks-grid");
+      await desktopPage.waitForURL(/\/settings#health/);
+      await desktopPage.getByTestId("settings-section-connections").waitFor({ state: "visible" });
+      await desktopPage.getByTestId("settings-section-scanner").waitFor({ state: "visible" });
+      await desktopPage.getByTestId("settings-section-ops").waitFor({ state: "visible" });
+      const checksGrid = desktopPage.getByTestId("health-checks-grid");
       await checksGrid.waitFor({ state: "visible" });
-      const doctorText = (await checksGrid.textContent()) ?? "";
-      expect(doctorText).toContain("docker");
-      expect(doctorText).toContain("caddy");
-      expect(doctorText).toContain("vault");
+      const healthText = (await checksGrid.textContent()) ?? "";
+      expect(healthText).toContain("docker");
+      expect(healthText).toContain("caddy");
+      expect(healthText).toContain("vault");
 
-      // Also visit Settings & CLI Auth cleanly
-      await desktopPage.goto(`${baseUrl}/settings`);
-      await desktopPage.getByTestId("go-live-button").waitFor({ state: "visible" });
+      // Verify CLI Auth page loads cleanly
       await desktopPage.goto(`${baseUrl}/cli-auth`);
       await desktopPage.getByText("Authorize Dockyard CLI").waitFor({ state: "visible" });
 
@@ -541,7 +554,7 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
       await desktopCtx.close();
     }
 
-    // Mobile viewport (390x844) navigation & layout cleanliness check
+    // Mobile viewport (390x844) with 4-item bottom nav
     const mobileCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const mobilePage = await mobileCtx.newPage();
     const mobileErrs = createErrorCollectors();
@@ -556,27 +569,24 @@ describe("Dockyard HQ Web App & PWA — Playwright E2E", () => {
       await mobilePage.goto(`${baseUrl}/`);
       await mobilePage.getByTestId("app-card-pixel-arcade").waitFor({ state: "visible" });
 
-      // Verify mobile bottom navigation is visible and functional
       const mobileNav = mobilePage.locator('nav[aria-label="Mobile navigation"]');
       await mobileNav.waitFor({ state: "visible" });
+      expect(await mobileNav.locator("a").count()).toBe(4);
 
-      // Check zero horizontal overflow on mobile Dashboard
       const hasOverflow = await mobilePage.evaluate(
         () => document.documentElement.scrollWidth > window.innerWidth + 2,
       );
       expect(hasOverflow).toBe(false);
 
-      // Navigate via mobile bottom nav to Feedback, Doctor, Settings, and back to Apps
+      await mobileNav.getByText("People").click();
+      await mobilePage.getByTestId("group-card-family").waitFor({ state: "visible" });
+
       await mobileNav.getByText("Feedback").click();
       await mobilePage.getByText("Polish high-score table").waitFor({ state: "visible" });
 
-      await mobileNav.getByText("Doctor").click();
-      await mobilePage.getByTestId("doctor-checks-grid").waitFor({ state: "visible" });
-
       await mobileNav.getByText("Settings").click();
-      await mobilePage.getByTestId("go-live-button").waitFor({ state: "visible" });
+      await mobilePage.getByTestId("health-checks-grid").waitFor({ state: "visible" });
 
-      // Check PWA manifest & icon.svg serve with valid headers
       const manifestRes = await fetch(`${baseUrl}/manifest.webmanifest`);
       expect(manifestRes.status).toBe(200);
       expect(manifestRes.headers.get("content-type")).toContain("application/manifest+json");

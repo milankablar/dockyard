@@ -3,6 +3,7 @@ import type { AlertAdapter, AlertMessage, CaddyJsonConfig, Clock } from "@dockya
 import type { EngineCaddyAdapter } from "../src/adapters/caddy.ts";
 import {
   allocateNonOverlappingSlash28,
+  type ContainerExecResult,
   type CreateContainerOptions,
   type DockerContainerEvent,
   type DockerContainerInspection,
@@ -126,6 +127,13 @@ export class FakeDockerAdapter implements EngineDockerAdapter {
 
   public buildBehavior: ((opts: EngineBuildImageOptions) => void) | null = null;
   public onContainerCreate: ((record: FakeContainerRecord) => void) | null = null;
+  public execCalls: Array<{ container: string; cmd: string[] }> = [];
+  public execHandler:
+    | ((
+        containerName: string,
+        cmd: string[],
+      ) => Promise<Partial<ContainerExecResult>> | Partial<ContainerExecResult>)
+    | null = null;
   public diskUsage: DockerDiskUsage = {
     imagesBytes: 500 * 1024 * 1024,
     containersBytes: 50 * 1024 * 1024,
@@ -328,6 +336,27 @@ export class FakeDockerAdapter implements EngineDockerAdapter {
     const logs = await this.getContainerLogs(containerId);
     await this.removeContainer(containerId, true);
     return { exitCode: 0, logs, timedOut: false };
+  }
+
+  async execInContainer(
+    containerIdOrName: string,
+    cmd: string[],
+    _opts?: { timeoutMs?: number; maxOutputBytes?: number },
+  ): Promise<ContainerExecResult> {
+    const ctr = this.findContainer(containerIdOrName);
+    if (!ctr) {
+      throw new Error(`Container "${containerIdOrName}" not found`);
+    }
+    this.execCalls.push({ container: ctr.name, cmd: [...cmd] });
+    if (this.execHandler) {
+      const res = await this.execHandler(ctr.name, cmd);
+      return {
+        exitCode: res.exitCode ?? 0,
+        output: res.output ?? "",
+        timedOut: res.timedOut ?? false,
+      };
+    }
+    return { exitCode: 0, output: "", timedOut: false };
   }
 
   watchEvents(

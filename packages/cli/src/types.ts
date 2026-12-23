@@ -57,15 +57,8 @@ export type CliCommand =
   | { kind: "version" }
   | { kind: "init"; url?: string; deviceName?: string }
   | { kind: "new"; options: NewCommandOptions }
-  | { kind: "clone"; slug: string; dir?: string }
   | { kind: "dev" }
-  | { kind: "save"; message?: string }
-  | { kind: "publish"; slug?: string }
+  | { kind: "deploy"; slug?: string; preview: boolean; branch?: string }
   | { kind: "status"; slug?: string }
   | { kind: "logs"; slug: string; follow: boolean; tail?: number }
-  | { kind: "rollback"; slug: string; backupId?: string }
-  | { kind: "doctor" }
-  | { kind: "config-export"; outFile?: string }
-  | { kind: "config-import"; file: string }
-  | { kind: "upgrade"; image: string }
-  | { kind: "unlock"; containerName: string; ownerEmail?: string };
+  | { kind: "rollback"; slug: string; backupId?: string };
