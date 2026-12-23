@@ -9,6 +9,7 @@
   "dependencies": {
     "@dockyard/core": "workspace:*",
     "drizzle-orm": "^0.44.0",
+    "hono": "^5.0.5",
     "zod": "^3.25.0"
   }
 }
