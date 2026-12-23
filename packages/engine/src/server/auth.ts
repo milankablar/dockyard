@@ -41,7 +41,8 @@ export const SETUP_SYSTEM_SECRET_KEYS = [
   "cloudflare_tunnel_token",
 ] as const;
 
-export const VAULT_REMOTE_PENTEST_TOKEN = "remote_pentest_token";
+export const SETUP_COOKIE_NAME = "dockyard_setup";
+export const VAULT_PENTEST_LLM_API_KEY = "pentest_llm_api_key";
 export const VAULT_FEEDBACK_API_TOKEN = "feedback_api_token";
 
 export interface SetupState {
@@ -85,14 +86,34 @@ export interface StoredCliDeviceCode {
 export interface AuthenticatedPrincipal {
   email: string;
   role: DockyardUserRole;
-  authMethod:
-    | "local"
-    | "cf-access-jwt"
-    | "cli-token"
-    | "feedback-token"
-    | "pentest-token"
-    | "setup-token";
-  scopes: Set<"hq" | "feedback" | "pentest" | "setup">;
+  authMethod: "local" | "cf-access-jwt" | "cli-token" | "feedback-token" | "setup-token";
+  scopes: Set<"hq" | "feedback" | "setup">;
+}
+
+export function parseCookieValue(
+  cookieHeader: string | null | undefined,
+  name: string,
+): string | null {
+  if (!cookieHeader) {
+    return null;
+  }
+  const parts = cookieHeader.split(";");
+  for (const part of parts) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) {
+      continue;
+    }
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      const rawVal = part.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(rawVal);
+      } catch {
+        return rawVal;
+      }
+    }
+  }
+  return null;
 }
 
 export function sha256Hex(value: string): string {
@@ -125,7 +146,7 @@ export function defaultSystemConfig(): SystemConfig {
     mode: "local",
     domain: "localhost",
     ownerEmail: "owner@localhost.invalid",
-    defaultWorkflowMode: "maker",
+    defaultDeployGate: "fast",
   });
 }
 
@@ -444,108 +465,14 @@ export interface AuthenticateApiRequestOptions {
   authorizationHeader?: string | null;
   cfAccessJwtHeader?: string | null;
   setupTokenHeader?: string | null;
-  requiredScope: "hq" | "feedback" | "pentest" | "setup";
+  cookieHeader?: string | null;
+  requiredScope: "hq" | "feedback" | "setup";
 }
 
-export async function authenticateApiRequest(
+async function verifyOwnerCfAccessJwt(
   opts: AuthenticateApiRequestOptions,
-): Promise<
-  { ok: true; principal: AuthenticatedPrincipal } | { ok: false; status: 401 | 403; error: string }
-> {
-  const bearer = extractBearerToken(opts.authorizationHeader);
-
-  if (opts.requiredScope === "setup") {
-    const setupToken = opts.setupTokenHeader?.trim() || bearer;
-    const valid = await verifySetupToken(opts.db, opts.clock, setupToken);
-    if (!valid) {
-      return { ok: false, status: 401, error: "Valid setup token required" };
-    }
-    return {
-      ok: true,
-      principal: {
-        email: "setup@dockyard.local",
-        role: "owner",
-        authMethod: "setup-token",
-        scopes: new Set(["setup"]),
-      },
-    };
-  }
-
-  const sysCfg = await getSystemConfig(opts.db);
-
-  // 1. Scoped remote pentest worker token
-  if (opts.requiredScope === "pentest" && bearer) {
-    const expected = await opts.vault.getSystemSecret(VAULT_REMOTE_PENTEST_TOKEN);
-    if (expected && timingSafeEqualStrings(bearer, expected)) {
-      return {
-        ok: true,
-        principal: {
-          email: "pentest-worker@dockyard.internal",
-          role: "owner",
-          authMethod: "pentest-token",
-          scopes: new Set(["pentest"]),
-        },
-      };
-    }
-  }
-
-  // 2. Scoped feedback / ship Chrome extension API token
-  if (opts.requiredScope === "feedback" && bearer) {
-    const expected = await opts.vault.getSystemSecret(VAULT_FEEDBACK_API_TOKEN);
-    if (expected && timingSafeEqualStrings(bearer, expected)) {
-      return {
-        ok: true,
-        principal: {
-          email: sysCfg.ownerEmail,
-          role: "owner",
-          authMethod: "feedback-token",
-          scopes: new Set(["feedback"]),
-        },
-      };
-    }
-  }
-
-  // 3. Hashed CLI bearer token (`dockyard_cli_...`) grants owner access across HQ/feedback/pentest
-  if (bearer?.startsWith("dockyard_cli_")) {
-    const cli = await verifyCliToken(opts.db, opts.clock, bearer);
-    if (cli) {
-      return {
-        ok: true,
-        principal: {
-          email: sysCfg.ownerEmail,
-          role: "owner",
-          authMethod: "cli-token",
-          scopes: new Set(["hq", "feedback", "pentest"]),
-        },
-      };
-    }
-    return { ok: false, status: 401, error: "Invalid CLI bearer token" };
-  }
-
-  // 4. Local mode grants localhost owner identity for HQ/feedback (pentest worker still needs token if configured)
-  if (sysCfg.mode === "local") {
-    if (opts.requiredScope === "pentest") {
-      const configuredToken = await opts.vault.getSystemSecret(VAULT_REMOTE_PENTEST_TOKEN);
-      if (configuredToken) {
-        return { ok: false, status: 401, error: "Valid remote pentest bearer token required" };
-      }
-    }
-    return {
-      ok: true,
-      principal: {
-        email: sysCfg.ownerEmail || "local@localhost",
-        role: "owner",
-        authMethod: "local",
-        scopes: new Set(["hq", "feedback", "pentest"]),
-      },
-    };
-  }
-
-  // 5. Cloudflare mode: strictly fail-closed RS256 Cf-Access-Jwt-Assertion
-  if (opts.requiredScope === "pentest") {
-    return { ok: false, status: 401, error: "Valid remote pentest bearer token required" };
-  }
-
+  sysCfg: SystemConfig,
+): Promise<{ ok: true; email: string } | { ok: false; status: 401 | 403; error: string }> {
   const teamDomain = sysCfg.cloudflareTeamDomain;
   const expectedAudience = await getSettingJson<string>(opts.db, SETTINGS_CF_ACCESS_AUD);
   if (!teamDomain || !expectedAudience) {
@@ -578,10 +505,115 @@ export async function authenticateApiRequest(
     };
   }
 
+  return { ok: true, email: verified.claims.email };
+}
+
+export async function authenticateApiRequest(
+  opts: AuthenticateApiRequestOptions,
+): Promise<
+  { ok: true; principal: AuthenticatedPrincipal } | { ok: false; status: 401 | 403; error: string }
+> {
+  const bearer = extractBearerToken(opts.authorizationHeader);
+  const sysCfg = await getSystemConfig(opts.db);
+
+  if (opts.requiredScope === "setup") {
+    // 1. Accept valid setup token from header, dockyard_setup cookie, or Bearer token
+    const cookieToken = parseCookieValue(opts.cookieHeader, SETUP_COOKIE_NAME);
+    const candidates = [opts.setupTokenHeader?.trim(), cookieToken?.trim(), bearer].filter(
+      (v): v is string => Boolean(v),
+    );
+    for (const candidate of candidates) {
+      if (await verifySetupToken(opts.db, opts.clock, candidate)) {
+        return {
+          ok: true,
+          principal: {
+            email: "setup@dockyard.local",
+            role: "owner",
+            authMethod: "setup-token",
+            scopes: new Set(["setup"]),
+          },
+        };
+      }
+    }
+
+    // 2. Also accept a valid Cloudflare Access RS256 owner JWT whenever Cloudflare mode + Access are configured
+    if (sysCfg.mode === "cloudflare" && opts.cfAccessJwtHeader?.trim()) {
+      const cfOwner = await verifyOwnerCfAccessJwt(opts, sysCfg);
+      if (cfOwner.ok) {
+        return {
+          ok: true,
+          principal: {
+            email: cfOwner.email,
+            role: "owner",
+            authMethod: "cf-access-jwt",
+            scopes: new Set(["setup", "hq", "feedback"]),
+          },
+        };
+      }
+      if (cfOwner.status === 403) {
+        return cfOwner;
+      }
+    }
+
+    return { ok: false, status: 401, error: "Valid setup session required" };
+  }
+
+  // 1. Scoped feedback / ship Chrome extension API token
+  if (opts.requiredScope === "feedback" && bearer) {
+    const expected = await opts.vault.getSystemSecret(VAULT_FEEDBACK_API_TOKEN);
+    if (expected && timingSafeEqualStrings(bearer, expected)) {
+      return {
+        ok: true,
+        principal: {
+          email: sysCfg.ownerEmail,
+          role: "owner",
+          authMethod: "feedback-token",
+          scopes: new Set(["feedback"]),
+        },
+      };
+    }
+  }
+
+  // 2. Hashed CLI bearer token (`dockyard_cli_...`) grants owner access across HQ/feedback
+  if (bearer?.startsWith("dockyard_cli_")) {
+    const cli = await verifyCliToken(opts.db, opts.clock, bearer);
+    if (cli) {
+      return {
+        ok: true,
+        principal: {
+          email: sysCfg.ownerEmail,
+          role: "owner",
+          authMethod: "cli-token",
+          scopes: new Set(["hq", "feedback"]),
+        },
+      };
+    }
+    return { ok: false, status: 401, error: "Invalid CLI bearer token" };
+  }
+
+  // 3. Local mode grants localhost owner identity for HQ/feedback
+  if (sysCfg.mode === "local") {
+    return {
+      ok: true,
+      principal: {
+        email: sysCfg.ownerEmail || "local@localhost",
+        role: "owner",
+        authMethod: "local",
+        scopes: new Set(["hq", "feedback"]),
+      },
+    };
+  }
+
+  // 4. Cloudflare mode: strictly fail-closed RS256 Cf-Access-Jwt-Assertion
+  const cfOwner = await verifyOwnerCfAccessJwt(opts, sysCfg);
+  if (!cfOwner.ok) {
+    return cfOwner;
+  }
+
   return {
     ok: true,
     principal: {
-      email: verified.claims.email,
+      email: cfOwner.email,
       role: "owner",
       authMethod: "cf-access-jwt",
       scopes: new Set(["hq", "feedback"]),

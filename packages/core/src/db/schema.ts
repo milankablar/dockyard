@@ -15,9 +15,9 @@ export const apps = sqliteTable("apps", {
   visibility: text("visibility", { enum: ["private", "gated", "public"] })
     .notNull()
     .default("private"),
-  workflowMode: text("workflow_mode", { enum: ["maker", "pro"] })
+  workflowMode: text("workflow_mode", { enum: ["fast", "proper", "maker", "pro"] })
     .notNull()
-    .default("maker"),
+    .default("fast"),
   customDomain: text("custom_domain"),
   status: text("status").notNull().default("pending"),
   liveSha: text("live_sha"),

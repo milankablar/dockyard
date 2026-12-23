@@ -1,12 +1,11 @@
-import type { DockyardMode, WorkflowMode } from "@dockyard/core";
+import type { DeployGate, DockyardMode } from "@dockyard/core";
 import { useCallback, useEffect, useState } from "react";
 import { Layout } from "./components/Layout.tsx";
-import { api, captureSetupTokenFromUrl, type SetupStatusResponse } from "./lib/api.ts";
+import { api, type SetupStatusResponse } from "./lib/api.ts";
 import { RouterProvider, useRouter } from "./lib/router.tsx";
 import { AppDetailPage } from "./pages/AppDetailPage.tsx";
 import { CliAuthPage } from "./pages/CliAuthPage.tsx";
 import { DashboardPage } from "./pages/DashboardPage.tsx";
-import { DoctorPage } from "./pages/DoctorPage.tsx";
 import { FeedbackPage } from "./pages/FeedbackPage.tsx";
 import { GroupsPage } from "./pages/GroupsPage.tsx";
 import { SettingsPage } from "./pages/SettingsPage.tsx";
@@ -15,22 +14,24 @@ import { SetupWizardPage } from "./pages/SetupWizardPage.tsx";
 function AppShell() {
   const { pathname, navigate } = useRouter();
   const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
-  const [defaultWorkflowMode, setDefaultWorkflowMode] = useState<WorkflowMode>("maker");
+  const [defaultDeployGate, setDefaultDeployGate] = useState<DeployGate>("fast");
+  const [recoveryKeyConfirmed, setRecoveryKeyConfirmed] = useState(true);
   const [doctorHealthy, setDoctorHealthy] = useState<boolean | null>(null);
   const [booting, setBooting] = useState(true);
 
   const refreshStatus = useCallback(async () => {
-    captureSetupTokenFromUrl();
     try {
       const status = await api.getSetupStatus();
       setSetupStatus(status);
+      setRecoveryKeyConfirmed(status.recoveryKeyConfirmed);
       if (status.setupComplete) {
         const [settingsRes, doctorRes] = await Promise.all([
           api.getSettings().catch(() => null),
           api.getDoctor().catch(() => null),
         ]);
         if (settingsRes) {
-          setDefaultWorkflowMode(settingsRes.config.defaultWorkflowMode);
+          setDefaultDeployGate(settingsRes.config.defaultDeployGate);
+          setRecoveryKeyConfirmed(settingsRes.recoveryKeyConfirmed);
         }
         if (doctorRes) {
           setDoctorHealthy(doctorRes.ok);
@@ -53,6 +54,13 @@ function AppShell() {
     }
   }, [booting, setupStatus, pathname, navigate]);
 
+  // Redirect legacy /doctor route to /settings#health
+  useEffect(() => {
+    if (!booting && setupStatus?.setupComplete && pathname === "/doctor") {
+      navigate("/settings#health", { replace: true });
+    }
+  }, [booting, setupStatus, pathname, navigate]);
+
   if (booting) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#090d16] text-xs font-mono text-slate-400">
@@ -71,7 +79,7 @@ function AppShell() {
 
   // Route matching
   const appMatch = /^\/apps\/([^/]+)\/?$/.exec(pathname);
-  let content = <DashboardPage defaultWorkflowMode={defaultWorkflowMode} />;
+  let content = <DashboardPage defaultDeployGate={defaultDeployGate} />;
 
   if (appMatch?.[1]) {
     content = <AppDetailPage slug={decodeURIComponent(appMatch[1])} />;
@@ -79,16 +87,20 @@ function AppShell() {
     content = <GroupsPage />;
   } else if (pathname === "/feedback") {
     content = <FeedbackPage />;
-  } else if (pathname === "/doctor") {
-    content = <DoctorPage />;
-  } else if (pathname === "/settings") {
+  } else if (pathname === "/settings" || pathname === "/doctor") {
     content = <SettingsPage onConfigUpdated={refreshStatus} />;
   } else if (pathname === "/cli-auth" || pathname === "/cli/auth") {
     content = <CliAuthPage />;
   }
 
   return (
-    <Layout mode={mode} domain={domain} doctorHealthy={doctorHealthy}>
+    <Layout
+      mode={mode}
+      domain={domain}
+      doctorHealthy={doctorHealthy}
+      recoveryKeyConfirmed={recoveryKeyConfirmed}
+      onRecoveryKeyConfirmed={refreshStatus}
+    >
       {content}
     </Layout>
   );

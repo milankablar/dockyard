@@ -8,6 +8,7 @@ import {
   deployments,
   getPreviewHostname,
   type Logger,
+  normalizeDeployGate,
 } from "@dockyard/core";
 import { and, eq } from "drizzle-orm";
 import type { RealGitHubAdapter } from "../adapters/github.ts";
@@ -216,8 +217,8 @@ export class GitHubSyncEngine {
 
     const branch = ref.replace(/^refs\/heads\//, "");
 
-    // Maker Mode: pushing to `draft` auto-deploys draft--<slug>.<domain>
-    if (branch === "draft" && appRow.workflowMode === "maker") {
+    // Fast Gate: pushing to `draft` auto-deploys draft--<slug>.<domain>
+    if (branch === "draft" && normalizeDeployGate(appRow.workflowMode) === "fast") {
       return this.deployPreviewForBranch(appRow, {
         ref: "draft",
         commitSha,
@@ -654,8 +655,8 @@ export class GitHubSyncEngine {
           outcomes.push({ slug: appRow.slug, action: res.action });
         }
 
-        // 2. Pro mode: check open PRs
-        if (appRow.workflowMode === "pro") {
+        // 2. Proper gate: check open PRs
+        if (normalizeDeployGate(appRow.workflowMode) === "proper") {
           const openPrs = await this.github.listPullRequests(appRow.repoOwner, appRow.repoName, {
             state: "open",
             base: appRow.defaultBranch,

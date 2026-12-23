@@ -20,32 +20,26 @@ Usage:
   dockyard <command> [options]
 
 Commands:
-  init [--url <hqUrl>]               Connect workstation to Dockyard HQ & install safety hooks
-  new <slug> [flags]                 Scaffold a Dockyard-ready app repository
-    --web | --app                    Choose starter (web = Caddy static, app = Bun+Hono+React)
+  init [--url <hqUrl>]                   Connect workstation to Dockyard HQ & install safety hooks
+  new <slug> [flags]                     Scaffold a Dockyard-ready app repository
+    --web | --app                        Choose starter (web = Caddy static, app = Bun+Hono+React)
     --game | --tool | --website | --custom   Select craft guide & archetype
-    --db                             Enable bun:sqlite + Drizzle WAL in /data/app.db (app)
-    --ws                             Enable native Bun WebSocket endpoint /ws (app)
-    --react | --vanilla              Choose client flavor (web --react, app --vanilla)
-    --singlefile                     Inline static bundle into single HTML file (web)
-    --dir <path>                     Output directory (default: ./<slug>)
-    --no-remote                      Skip registering remote app on Dockyard HQ
-  clone <slug> [--dir <path>]        Clone a Dockyard app repo & install pre-push safety hook
-  dev                                Validate app.yaml + env vars and start local dev server
-  save [message]                     Maker Mode: ensure draft branch, commit & push preview
-  publish [slug]                     Publish draft to production (or print PR link in Pro Mode)
-  status [slug]                      Show fleet or single-app deployment status
-  logs <slug> [--follow] [--tail N]  View or stream live application container logs
-  rollback <slug> [--backup <id>]    Instant rollback to previous release (and optional backup)
-  doctor                             Check local toolchain, safety hooks, and server health
-  config export [-o <file>]          Export portable IaC config JSON (write-only key names)
-  config import <file>               Import portable IaC config JSON into Dockyard HQ
-  upgrade [image]                    Trigger crash-safe control-plane upgrade
-  unlock [--owner-email <email>]     Break-glass owner recovery guidance / container command
+    --db                                 Enable bun:sqlite + Drizzle WAL in /data/app.db (app)
+    --ws                                 Enable native Bun WebSocket endpoint /ws (app)
+    --react | --vanilla                  Choose client flavor (web --react, app --vanilla)
+    --singlefile                         Inline static bundle into single HTML file (web)
+    --dir <path>                         Output directory (default: ./<slug>)
+    --no-remote                          Skip registering remote app on Dockyard HQ
+  dev                                    Validate app.yaml + env vars and start local dev server
+  deploy [slug] [--preview] [--branch <name>]
+                                         Deploy to production or preview (respects Fast/Proper gate)
+  status [slug]                          Show fleet or single-app deployment status
+  logs <slug> [--follow] [--tail N]      View or stream live application container logs
+  rollback <slug> [--backup <id>]        Instant rollback to previous release (and optional backup)
 
 Options:
-  -h, --help                         Show this help message
-  -v, --version                      Show CLI version`;
+  -h, --help                             Show this help message
+  -v, --version                          Show CLI version`;
 }
 
 function readFlagValue(args: string[], index: number, flagName: string): string {
@@ -186,38 +180,28 @@ export function parseCliArgs(argv: string[]): CliCommand {
       };
     }
 
-    case "clone": {
+    case "dev":
+      return { kind: "dev" };
+
+    case "deploy": {
       let slug: string | undefined;
-      let dir: string | undefined;
+      let preview = false;
+      let branch: string | undefined;
       for (let i = 0; i < rest.length; i++) {
         const arg = rest[i];
         if (!arg) continue;
-        if (arg === "--dir") {
-          dir = readFlagValue(rest, i, "--dir");
+        if (arg === "--preview") {
+          preview = true;
+        } else if (arg === "--branch") {
+          branch = readFlagValue(rest, i, "--branch");
           i++;
         } else if (!arg.startsWith("-") && !slug) {
           slug = arg;
         } else {
-          throw new CliUsageError(`Unknown option for clone: ${arg}`);
+          throw new CliUsageError(`Unknown option for deploy: ${arg}`);
         }
       }
-      if (!slug) {
-        throw new CliUsageError("Usage: dockyard clone <slug> [--dir <path>]");
-      }
-      return { kind: "clone", slug, dir };
-    }
-
-    case "dev":
-      return { kind: "dev" };
-
-    case "save": {
-      const message = rest.length > 0 ? rest.join(" ") : undefined;
-      return { kind: "save", message };
-    }
-
-    case "publish": {
-      const slug = rest[0] && !rest[0].startsWith("-") ? rest[0] : undefined;
-      return { kind: "publish", slug };
+      return { kind: "deploy", slug, preview, branch };
     }
 
     case "status": {
@@ -272,58 +256,6 @@ export function parseCliArgs(argv: string[]): CliCommand {
         throw new CliUsageError("Usage: dockyard rollback <slug> [--backup <id>]");
       }
       return { kind: "rollback", slug, backupId };
-    }
-
-    case "doctor":
-      return { kind: "doctor" };
-
-    case "config": {
-      const sub = rest[0];
-      if (sub === "export") {
-        let outFile: string | undefined;
-        for (let i = 1; i < rest.length; i++) {
-          const arg = rest[i];
-          if (arg === "-o" || arg === "--output") {
-            outFile = readFlagValue(rest, i, arg);
-            i++;
-          } else {
-            throw new CliUsageError(`Unknown option for config export: ${arg}`);
-          }
-        }
-        return { kind: "config-export", outFile };
-      }
-      if (sub === "import") {
-        const file = rest[1];
-        if (!file || file.startsWith("-")) {
-          throw new CliUsageError("Usage: dockyard config import <file>");
-        }
-        return { kind: "config-import", file };
-      }
-      throw new CliUsageError("Usage: dockyard config <export [-o <file>] | import <file>>");
-    }
-
-    case "upgrade": {
-      const image =
-        rest[0] && !rest[0].startsWith("-") ? rest[0] : "ghcr.io/milankablar/dockyard:latest";
-      return { kind: "upgrade", image };
-    }
-
-    case "unlock": {
-      let containerName = "dockyard";
-      let ownerEmail: string | undefined;
-      for (let i = 0; i < rest.length; i++) {
-        const arg = rest[i];
-        if (arg === "--container") {
-          containerName = readFlagValue(rest, i, "--container");
-          i++;
-        } else if (arg === "--owner-email") {
-          ownerEmail = readFlagValue(rest, i, "--owner-email");
-          i++;
-        } else {
-          throw new CliUsageError(`Unknown option for unlock: ${arg}`);
-        }
-      }
-      return { kind: "unlock", containerName, ownerEmail };
     }
 
     default:

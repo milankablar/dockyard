@@ -1,37 +1,55 @@
-import type { SystemConfig, WorkflowMode } from "@dockyard/core";
+import type { DeployGate, SystemConfig } from "@dockyard/core";
 import {
+  Activity,
+  ArrowUpCircle,
   Bell,
+  CheckCircle2,
   Cloud,
   Database,
-  Download,
   ExternalLink,
+  Github,
+  HardDrive,
   KeyRound,
+  RefreshCw,
   Shield,
   Terminal,
   Trash2,
-  Upload,
+  XCircle,
   Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { Badge, Button, Input, Modal, Panel, Select } from "../components/Ui.tsx";
-import { ApiError, api, type CliTokenSummary, type SystemSettingsResponse } from "../lib/api.ts";
-import { formatRelativeTime } from "../lib/format.ts";
+import { Badge, Button, CopyButton, Input, Modal, Panel, Select } from "../components/Ui.tsx";
+import {
+  ApiError,
+  api,
+  type CliTokenSummary,
+  type DoctorResponse,
+  type SystemSettingsResponse,
+} from "../lib/api.ts";
+import { formatBytes, formatRelativeTime } from "../lib/format.ts";
 
 export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promise<void> }) {
   const [settingsData, setSettingsData] = useState<SystemSettingsResponse | null>(null);
+  const [doctor, setDoctor] = useState<DoctorResponse | null>(null);
   const [cliTokens, setCliTokens] = useState<CliTokenSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Editable System Config fields
+  // Section 1: Connections & Defaults
   const [ownerEmail, setOwnerEmail] = useState("");
-  const [defaultWorkflowMode, setDefaultWorkflowMode] = useState<WorkflowMode>("maker");
+  const [defaultDeployGate, setDefaultDeployGate] = useState<DeployGate>("fast");
   const [lanDirect, setLanDirect] = useState(false);
-  const [remotePentestEnabled, setRemotePentestEnabled] = useState(false);
 
-  // Offsite Restic Backup
+  // Section 2: Security Scanner (Kali + LLM API)
+  const [llmEnabled, setLlmEnabled] = useState(false);
+  const [llmBaseUrl, setLlmBaseUrl] = useState("");
+  const [llmModel, setLlmModel] = useState("");
+  const [llmKaliImage, setLlmKaliImage] = useState("kalilinux/kali-rolling");
+  const [llmApiKey, setLlmApiKey] = useState("");
+
+  // Section 3: Operations (Backups, Alerts, Extension Token, Upgrade)
   const [backupEnabled, setBackupEnabled] = useState(false);
   const [backupProvider, setBackupProvider] =
     useState<SystemConfig["backupConfig"]["provider"]>("s3");
@@ -40,50 +58,47 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
   const [resticPassword, setResticPassword] = useState("");
   const [resticAwsKeyId, setResticAwsKeyId] = useState("");
   const [resticAwsSecret, setResticAwsSecret] = useState("");
-
-  // R2 Uploads (ship-assets)
-  const [r2Enabled, setR2Enabled] = useState(false);
-  const [r2AccountId, setR2AccountId] = useState("");
-  const [r2BucketName, setR2BucketName] = useState("ship-assets");
-  const [r2PublicBaseUrl, setR2PublicBaseUrl] = useState("");
-
-  // Alerts
   const [alertEnabled, setAlertEnabled] = useState(false);
   const [alertWebhookUrl, setAlertWebhookUrl] = useState("");
-
-  // Tokens (Write-Only)
-  const [remotePentestToken, setRemotePentestToken] = useState("");
   const [feedbackApiToken, setFeedbackApiToken] = useState("");
+  const [targetImage, setTargetImage] = useState("ghcr.io/milankablar/dockyard:latest");
 
-  // Go Live on a Domain Modal
+  // Go Live Modal (1 single Cloudflare API token input — NO AUD field!)
   const [showGoLiveModal, setShowGoLiveModal] = useState(false);
   const [goLiveDomain, setGoLiveDomain] = useState("");
   const [goLiveCfToken, setGoLiveCfToken] = useState("");
-  const [goLiveAccessAud, setGoLiveAccessAud] = useState("");
   const [ztActivationUrl, setZtActivationUrl] = useState<string | null>(null);
+
+  // One-time Recovery Key Modal
+  const [showRecoveryModal, setShowRecoveryModal] = useState(false);
+  const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     setError(null);
     try {
-      const [sRes, tokRes] = await Promise.all([
+      const [sRes, docRes, tokRes] = await Promise.all([
         api.getSettings(),
+        api.getDoctor().catch(() => null),
         api.listCliTokens().catch(() => ({ tokens: [] })),
       ]);
       setSettingsData(sRes);
+      setDoctor(docRes);
       setCliTokens(tokRes.tokens);
+
       const cfg = sRes.config;
       setOwnerEmail(cfg.ownerEmail);
-      setDefaultWorkflowMode(cfg.defaultWorkflowMode);
+      setDefaultDeployGate(cfg.defaultDeployGate);
       setLanDirect(cfg.lanDirect);
-      setRemotePentestEnabled(cfg.remotePentestEnabled);
+
+      setLlmEnabled(cfg.pentestLlmConfig.enabled);
+      setLlmBaseUrl(cfg.pentestLlmConfig.baseUrl ?? "");
+      setLlmModel(cfg.pentestLlmConfig.model ?? "");
+      setLlmKaliImage(cfg.pentestLlmConfig.kaliImage ?? "kalilinux/kali-rolling");
+
       setBackupEnabled(cfg.backupConfig.enabled);
       setBackupProvider(cfg.backupConfig.provider);
       setBackupRepoUrl(cfg.backupConfig.repositoryUrl ?? "");
       setBackupRetentionDays(String(cfg.backupConfig.retentionDays));
-      setR2Enabled(cfg.r2Config.enabled);
-      setR2AccountId(cfg.r2Config.accountId ?? "");
-      setR2BucketName(cfg.r2Config.bucketName ?? "ship-assets");
-      setR2PublicBaseUrl(cfg.r2Config.publicBaseUrl ?? "");
       setAlertEnabled(cfg.alertConfig.enabled);
       setAlertWebhookUrl(cfg.alertConfig.webhookUrl ?? "");
     } catch (err) {
@@ -97,6 +112,13 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
     void loadAll();
   }, [loadAll]);
 
+  // Smooth scroll to #health when navigated via /doctor or sidebar status dot
+  useEffect(() => {
+    if (!loading && window.location.hash === "#health") {
+      document.getElementById("health")?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [loading]);
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -104,38 +126,27 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
     setNotice(null);
     try {
       const secrets: Record<string, string> = {};
-      if (resticPassword.trim()) {
-        secrets.resticPassword = resticPassword.trim();
-      }
-      if (resticAwsKeyId.trim()) {
-        secrets.resticAwsAccessKeyId = resticAwsKeyId.trim();
-      }
-      if (resticAwsSecret.trim()) {
-        secrets.resticAwsSecretAccessKey = resticAwsSecret.trim();
-      }
-      if (remotePentestToken.trim()) {
-        secrets.remotePentestToken = remotePentestToken.trim();
-      }
-      if (feedbackApiToken.trim()) {
-        secrets.feedbackApiToken = feedbackApiToken.trim();
-      }
+      if (resticPassword.trim()) secrets.resticPassword = resticPassword.trim();
+      if (resticAwsKeyId.trim()) secrets.resticAwsAccessKeyId = resticAwsKeyId.trim();
+      if (resticAwsSecret.trim()) secrets.resticAwsSecretAccessKey = resticAwsSecret.trim();
+      if (llmApiKey.trim()) secrets.pentestLlmApiKey = llmApiKey.trim();
+      if (feedbackApiToken.trim()) secrets.feedbackApiToken = feedbackApiToken.trim();
 
       await api.updateSettings({
         ownerEmail: ownerEmail.trim(),
-        defaultWorkflowMode,
+        defaultDeployGate,
         lanDirect,
-        remotePentestEnabled,
+        pentestLlmConfig: {
+          enabled: llmEnabled,
+          baseUrl: llmBaseUrl.trim() || undefined,
+          model: llmModel.trim() || undefined,
+          kaliImage: llmKaliImage.trim() || "kalilinux/kali-rolling",
+        },
         backupConfig: {
           enabled: backupEnabled,
           provider: backupProvider,
           repositoryUrl: backupRepoUrl.trim() || undefined,
           retentionDays: Number.parseInt(backupRetentionDays, 10) || 30,
-        },
-        r2Config: {
-          enabled: r2Enabled,
-          accountId: r2AccountId.trim() || undefined,
-          bucketName: r2BucketName.trim() || undefined,
-          publicBaseUrl: r2PublicBaseUrl.trim() || undefined,
         },
         alertConfig: {
           enabled: alertEnabled,
@@ -145,11 +156,10 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
         ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
       });
 
-      // Immediately clear write-only secret inputs
       setResticPassword("");
       setResticAwsKeyId("");
       setResticAwsSecret("");
-      setRemotePentestToken("");
+      setLlmApiKey("");
       setFeedbackApiToken("");
 
       setNotice("Settings saved.");
@@ -157,6 +167,53 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
       await onConfigUpdated();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to save settings.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleOpenRecoveryKey = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.getRecoveryKey();
+      setRecoveryKey(res.recoveryKey);
+      setShowRecoveryModal(true);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to load recovery key.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmRecoveryKey = async () => {
+    setBusy(true);
+    try {
+      await api.confirmRecoveryKey();
+      setRecoveryKey(null);
+      setShowRecoveryModal(false);
+      setNotice("Vault recovery key confirmed and permanently sealed (410 Gone).");
+      await loadAll();
+      await onConfigUpdated();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to confirm recovery key.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunJanitor = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.runJanitor();
+      setNotice(
+        `Janitor finished: removed ${res.result.removedImages.length} old image(s), reclaimed ${formatBytes(res.result.reclaimedBuildCacheBytes)} build cache.`,
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to run janitor.");
     } finally {
       setBusy(false);
     }
@@ -176,48 +233,18 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
     }
   };
 
-  const handleExportConfig = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const snapshot = await api.exportConfig();
-      const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `dockyard-config-${new Date().toISOString().slice(0, 10)}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setNotice("Exported portable IaC config JSON (zero plaintext secrets included).");
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to export config.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleImportConfig = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) {
-      return;
-    }
+  const handleUpgrade = async () => {
+    if (!targetImage.trim()) return;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const text = await file.text();
-      const parsed: unknown = JSON.parse(text);
-      const res = await api.importConfig(parsed);
-      setNotice(
-        `Imported IaC snapshot (${res.importedApps} app(s), ${res.importedGroups} group(s)).`,
-      );
-      await loadAll();
-      await onConfigUpdated();
+      await api.triggerUpgrade(targetImage.trim());
+      setNotice(`Control-plane upgrade triggered for ${targetImage.trim()}.`);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to import config snapshot.");
+      setError(err instanceof ApiError ? err.message : "Failed to trigger self-upgrade.");
     } finally {
       setBusy(false);
-      e.target.value = "";
     }
   };
 
@@ -230,7 +257,6 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
       await api.connectCloudflare({
         apiToken: goLiveCfToken.trim(),
         domain: goLiveDomain.trim(),
-        accessAud: goLiveAccessAud.trim() || undefined,
       });
       setGoLiveCfToken("");
       setShowGoLiveModal(false);
@@ -277,8 +303,7 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-white">Settings</h1>
           <p className="mt-0.5 text-xs text-slate-400">
-            Control-plane mode, offsite backups, alerts, remote pentest tokens, and portable IaC
-            config.
+            Connections, security scanner (Kali + LLM), and live system health.
           </p>
         </div>
         {isLocal && (
@@ -304,11 +329,16 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
         </div>
       )}
 
-      <form onSubmit={handleSaveSettings} className="space-y-5">
-        {/* General & Workflow */}
-        <Panel className="space-y-4 p-5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-white">General &amp; Workflow Defaults</h2>
+      <form onSubmit={handleSaveSettings} className="space-y-6">
+        {/* SECTION 1: Connections & Recovery Key */}
+        <Panel className="space-y-5 p-5" data-testid="settings-section-connections">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Cloud className="h-4 w-4 text-sky-400" />
+              <h2 className="text-sm font-semibold text-white">
+                1. Connections &amp; Recovery Key
+              </h2>
+            </div>
             <Badge tone={isLocal ? "neutral" : "sky"}>
               {isLocal ? "Local Mode (*.localhost)" : `Cloudflare (${settingsData.config.domain})`}
             </Badge>
@@ -329,17 +359,71 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
             </div>
 
             <div>
-              <label htmlFor="settings-workflow" className="mb-1 block text-xs text-slate-300">
-                Default Workflow Mode for New Apps
+              <label htmlFor="settings-deploy-gate" className="mb-1 block text-xs text-slate-300">
+                Default Deploy Gate for New Apps
               </label>
               <Select
-                id="settings-workflow"
-                value={defaultWorkflowMode}
-                onChange={(e) => setDefaultWorkflowMode(e.target.value as WorkflowMode)}
+                id="settings-deploy-gate"
+                value={defaultDeployGate}
+                onChange={(e) => setDefaultDeployGate(e.target.value as DeployGate)}
               >
-                <option value="maker">Maker Mode (Plain-English Publish &amp; Undo)</option>
-                <option value="pro">Pro Mode (PR Previews &amp; Protected Main)</option>
+                <option value="fast">Fast (1-click Deploy &amp; quick previews)</option>
+                <option value="proper">Proper (PR previews + green CI required)</option>
               </Select>
+            </div>
+          </div>
+
+          {/* GitHub App & Recovery Key Status Row */}
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-[#090d16] px-3.5 py-3 text-xs">
+              <div className="flex items-center gap-2">
+                <Github className="h-4 w-4 text-slate-300" />
+                <div>
+                  <div className="font-medium text-slate-200">GitHub App</div>
+                  <div className="text-[11px] text-slate-500">
+                    {settingsData.githubAppSlug ? settingsData.githubAppSlug : "Not connected"}
+                  </div>
+                </div>
+              </div>
+              {settingsData.githubInstallUrl ? (
+                <a
+                  href={settingsData.githubInstallUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-sky-300 hover:bg-slate-700"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>Install on Repos</span>
+                </a>
+              ) : (
+                <Badge tone="neutral">Optional</Badge>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-[#090d16] px-3.5 py-3 text-xs">
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-amber-300" />
+                <div>
+                  <div className="font-medium text-slate-200">Vault Recovery Key</div>
+                  <div className="text-[11px] text-slate-500">
+                    {settingsData.recoveryKeyConfirmed
+                      ? "Backed up & sealed (410 Gone)"
+                      : "Waiting for one-time backup"}
+                  </div>
+                </div>
+              </div>
+              {settingsData.recoveryKeyConfirmed ? (
+                <Badge tone="emerald">Sealed</Badge>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy}
+                  onClick={() => void handleOpenRecoveryKey()}
+                >
+                  Back Up Key
+                </Button>
+              )}
             </div>
           </div>
 
@@ -354,298 +438,390 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
           </label>
         </Panel>
 
-        {/* Offsite Restic Backups */}
-        <Panel className="space-y-4 p-5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Database className="h-4 w-4 text-sky-400" />
-              <h2 className="text-sm font-semibold text-white">Offsite Backups (restic)</h2>
-            </div>
-            <Badge tone={configuredSet.has("restic_password") ? "emerald" : "neutral"}>
-              {configuredSet.has("restic_password") ? "Vault Password Set" : "No Password Set"}
-            </Badge>
-          </div>
-
-          <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
-            <input
-              type="checkbox"
-              checked={backupEnabled}
-              onChange={(e) => setBackupEnabled(e.target.checked)}
-              className="h-4 w-4 rounded border-slate-600 accent-sky-500"
-            />
-            <span>
-              Enable nightly encrypted restic backups (excludes previews &amp; master.key)
-            </span>
-          </label>
-
-          <div className="grid gap-3 sm:grid-cols-3">
-            <div>
-              <label htmlFor="backup-provider" className="mb-1 block text-xs text-slate-400">
-                Provider
-              </label>
-              <Select
-                id="backup-provider"
-                value={backupProvider}
-                onChange={(e) =>
-                  setBackupProvider(e.target.value as SystemConfig["backupConfig"]["provider"])
-                }
-              >
-                <option value="local">Local</option>
-                <option value="s3">S3</option>
-                <option value="r2">Cloudflare R2</option>
-                <option value="b2">Backblaze B2</option>
-                <option value="sftp">SFTP</option>
-              </Select>
-            </div>
-            <div>
-              <label htmlFor="backup-repo-url" className="mb-1 block text-xs text-slate-400">
-                Repository URL
-              </label>
-              <Input
-                id="backup-repo-url"
-                placeholder="s3:https://.../dockyard"
-                value={backupRepoUrl}
-                onChange={(e) => setBackupRepoUrl(e.target.value)}
-              />
-            </div>
-            <div>
-              <label htmlFor="backup-retention" className="mb-1 block text-xs text-slate-400">
-                Retention (days)
-              </label>
-              <Input
-                id="backup-retention"
-                type="number"
-                min={1}
-                max={3650}
-                value={backupRetentionDays}
-                onChange={(e) => setBackupRetentionDays(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <div className="grid gap-3 sm:grid-cols-3">
-            <Input
-              type="password"
-              placeholder="New restic password (write-only)"
-              value={resticPassword}
-              onChange={(e) => setResticPassword(e.target.value)}
-            />
-            <Input
-              type="password"
-              placeholder="AWS/R2 Access Key ID (write-only)"
-              value={resticAwsKeyId}
-              onChange={(e) => setResticAwsKeyId(e.target.value)}
-            />
-            <Input
-              type="password"
-              placeholder="AWS/R2 Secret Access Key (write-only)"
-              value={resticAwsSecret}
-              onChange={(e) => setResticAwsSecret(e.target.value)}
-            />
-          </div>
-        </Panel>
-
-        {/* R2 Upload Settings (ship-assets) */}
-        <Panel className="space-y-4 p-5">
-          <div className="flex items-center gap-2">
-            <Upload className="h-4 w-4 text-sky-400" />
-            <h2 className="text-sm font-semibold text-white">
-              R2 Screenshot Storage (<span className="font-mono">ship-assets</span>)
-            </h2>
-          </div>
-          <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
-            <input
-              type="checkbox"
-              checked={r2Enabled}
-              onChange={(e) => setR2Enabled(e.target.checked)}
-              className="h-4 w-4 rounded border-slate-600 accent-sky-500"
-            />
-            <span>Store feedback &amp; ship extension screenshots in Cloudflare R2</span>
-          </label>
-          <div className="grid gap-3 sm:grid-cols-3">
-            <Input
-              placeholder="Cloudflare Account ID"
-              value={r2AccountId}
-              onChange={(e) => setR2AccountId(e.target.value)}
-            />
-            <Input
-              placeholder="Bucket name (e.g. ship-assets)"
-              value={r2BucketName}
-              onChange={(e) => setR2BucketName(e.target.value)}
-            />
-            <Input
-              type="url"
-              placeholder="Public Base URL (https://assets...)"
-              value={r2PublicBaseUrl}
-              onChange={(e) => setR2PublicBaseUrl(e.target.value)}
-            />
-          </div>
-        </Panel>
-
-        {/* Alert Webhooks */}
-        <Panel className="space-y-4 p-5">
+        {/* SECTION 2: Security Scanner (Kali + LLM API) */}
+        <Panel className="space-y-4 p-5" data-testid="settings-section-scanner">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Bell className="h-4 w-4 text-amber-400" />
-              <h2 className="text-sm font-semibold text-white">Alert Webhooks</h2>
+              <Shield className="h-4 w-4 text-sky-400" />
+              <h2 className="text-sm font-semibold text-white">
+                2. Security Scanner (Kali + LLM API)
+              </h2>
             </div>
-            <Button size="sm" variant="secondary" disabled={busy} onClick={handleSendTestAlert}>
-              <Zap className="h-3.5 w-3.5" />
-              <span>Send Test Alert</span>
-            </Button>
+            <Badge tone={configuredSet.has("pentest_llm_api_key") ? "emerald" : "neutral"}>
+              {configuredSet.has("pentest_llm_api_key") ? "API Key Stored" : "API Key Optional"}
+            </Badge>
           </div>
+          <p className="text-xs text-slate-400">
+            Built-in deterministic checks always run. Optionally attach an ephemeral Kali container
+            driven by any OpenAI-compatible LLM (Ollama, vLLM, OpenAI, OpenRouter) against isolated
+            zero-egress staging containers.
+          </p>
 
           <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
             <input
               type="checkbox"
-              checked={alertEnabled}
-              onChange={(e) => setAlertEnabled(e.target.checked)}
+              data-testid="pentest-llm-toggle"
+              checked={llmEnabled}
+              onChange={(e) => setLlmEnabled(e.target.checked)}
               className="h-4 w-4 rounded border-slate-600 accent-sky-500"
             />
-            <span>
-              Notify on deploy failures, backup failures, 5xx bursts, and high-severity findings
-            </span>
-          </label>
-
-          <Input
-            type="url"
-            placeholder="Discord, Telegram, ntfy, or generic JSON webhook URL"
-            value={alertWebhookUrl}
-            onChange={(e) => setAlertWebhookUrl(e.target.value)}
-          />
-        </Panel>
-
-        {/* Remote Pentest (blackbox) & Feedback Tokens */}
-        <Panel className="space-y-4 p-5">
-          <div className="flex items-center gap-2">
-            <Shield className="h-4 w-4 text-sky-400" />
-            <h2 className="text-sm font-semibold text-white">
-              Remote Pentest (<span className="font-mono">blackbox</span>) &amp; Extension Tokens
-            </h2>
-          </div>
-
-          <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
-            <input
-              type="checkbox"
-              checked={remotePentestEnabled}
-              onChange={(e) => setRemotePentestEnabled(e.target.checked)}
-              className="h-4 w-4 rounded border-slate-600 accent-sky-500"
-            />
-            <span>Enable remote blackbox pentest worker queue (/api/pentest/jobs/next)</span>
+            <span>Enable ephemeral Kali + LLM API security audit alongside built-in checks</span>
           </label>
 
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
-              <div className="mb-1 flex items-center justify-between text-xs text-slate-400">
-                <span>Remote Pentest Worker Token</span>
-                <Badge tone={configuredSet.has("remote_pentest_token") ? "emerald" : "neutral"}>
-                  {configuredSet.has("remote_pentest_token") ? "Configured" : "Not set"}
-                </Badge>
-              </div>
+              <label htmlFor="llm-base-url" className="mb-1 block text-xs text-slate-400">
+                OpenAI-Compatible Base URL
+              </label>
               <Input
-                type="password"
-                placeholder="Set or rotate pentest bearer token"
-                value={remotePentestToken}
-                onChange={(e) => setRemotePentestToken(e.target.value)}
+                id="llm-base-url"
+                placeholder="http://192.168.3.20:11434/v1 or https://api.openai.com/v1"
+                value={llmBaseUrl}
+                onChange={(e) => setLlmBaseUrl(e.target.value)}
               />
             </div>
-
             <div>
-              <div className="mb-1 flex items-center justify-between text-xs text-slate-400">
-                <span>Ship Chrome Extension Feedback Token</span>
-                <Badge tone={configuredSet.has("feedback_api_token") ? "emerald" : "neutral"}>
-                  {configuredSet.has("feedback_api_token") ? "Configured" : "Not set"}
-                </Badge>
-              </div>
+              <label htmlFor="llm-model" className="mb-1 block text-xs text-slate-400">
+                Model Name
+              </label>
               <Input
+                id="llm-model"
+                placeholder="e.g. qwen3-coder or gpt-4.1-mini"
+                value={llmModel}
+                onChange={(e) => setLlmModel(e.target.value)}
+              />
+            </div>
+            <div>
+              <label htmlFor="llm-api-key" className="mb-1 block text-xs text-slate-400">
+                API Key (optional, write-only in AgeVault)
+              </label>
+              <Input
+                id="llm-api-key"
                 type="password"
-                placeholder="Set or rotate feedback bearer token"
-                value={feedbackApiToken}
-                onChange={(e) => setFeedbackApiToken(e.target.value)}
+                placeholder="Leave blank for local Ollama / unchanged"
+                value={llmApiKey}
+                onChange={(e) => setLlmApiKey(e.target.value)}
+              />
+            </div>
+            <div>
+              <label htmlFor="llm-kali-image" className="mb-1 block text-xs text-slate-400">
+                Ephemeral Scanner Image
+              </label>
+              <Input
+                id="llm-kali-image"
+                placeholder="kalilinux/kali-rolling"
+                value={llmKaliImage}
+                onChange={(e) => setLlmKaliImage(e.target.value)}
+                className="font-mono text-xs"
               />
             </div>
           </div>
         </Panel>
 
-        <div className="flex justify-end">
-          <Button type="submit" variant="primary" disabled={busy}>
-            <KeyRound className="h-4 w-4" />
-            <span>{busy ? "Saving..." : "Save Settings"}</span>
-          </Button>
-        </div>
-      </form>
-
-      {/* Portable Config IaC Export & Import */}
-      <Panel className="p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-sm font-semibold text-white">Config-as-Code (Portable Snapshot)</h2>
-            <p className="mt-0.5 text-xs text-slate-400">
-              Export or restore system config, Address Book groups, and app definitions. Secret key
-              names are included; plaintext values are strictly excluded.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button variant="secondary" size="sm" disabled={busy} onClick={handleExportConfig}>
-              <Download className="h-3.5 w-3.5" />
-              <span>Export JSON</span>
-            </Button>
-            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-800">
-              <Upload className="h-3.5 w-3.5" />
-              <span>Import JSON</span>
-              <input
-                type="file"
-                accept="application/json"
-                className="hidden"
-                onChange={handleImportConfig}
-              />
-            </label>
-          </div>
-        </div>
-      </Panel>
-
-      {/* Authorized CLI Tokens */}
-      <Panel className="p-5">
-        <div className="mb-3 flex items-center gap-2">
-          <Terminal className="h-4 w-4 text-sky-400" />
-          <h2 className="text-sm font-semibold text-white">Authorized CLI Devices</h2>
-        </div>
-        {cliTokens.length === 0 ? (
-          <p className="text-xs text-slate-500">
-            No CLI devices authorized yet. Run <span className="font-mono">dockyard init</span> on
-            your workstation to pair via <span className="font-mono">/cli-auth</span>.
-          </p>
-        ) : (
-          <div className="divide-y divide-slate-800 rounded-lg border border-slate-800 bg-[#090d16]">
-            {cliTokens.map((tok) => (
-              <div key={tok.id} className="flex items-center justify-between px-4 py-2.5 text-xs">
+        {/* SECTION 3: Operations & System Health */}
+        <div id="health" className="space-y-5 scroll-mt-6" data-testid="settings-section-ops">
+          {/* Live System Health & Janitor */}
+          <Panel className="space-y-4 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Activity className="h-4 w-4 text-emerald-400" />
                 <div>
-                  <div className="font-medium text-slate-200">{tok.name}</div>
-                  <div className="font-mono text-[11px] text-slate-500">
-                    created {formatRelativeTime(tok.createdAt)} · last used{" "}
-                    {formatRelativeTime(tok.lastUsedAt)}
+                  <h2 className="text-sm font-semibold text-white">
+                    3. Operations &amp; System Health
+                  </h2>
+                  {doctor && (
+                    <div className="font-mono text-[11px] text-slate-500">
+                      v{doctor.version} ({doctor.commitSha}) · {doctor.appsSummary.live}/
+                      {doctor.appsSummary.total} apps live
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy}
+                  onClick={() => void loadAll()}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Refresh</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy}
+                  onClick={() => void handleRunJanitor()}
+                  data-testid="run-janitor-button"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Run Janitor</span>
+                </Button>
+              </div>
+            </div>
+
+            {doctor && (
+              <>
+                <div
+                  className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3"
+                  data-testid="health-checks-grid"
+                >
+                  {doctor.checks.map((check) => (
+                    <div
+                      key={check.id}
+                      className={`rounded-lg border p-3 text-xs ${
+                        check.ok
+                          ? "border-slate-800 bg-[#090d16]"
+                          : "border-rose-500/40 bg-rose-500/5"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 font-semibold capitalize text-white">
+                          {check.ok ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                          ) : (
+                            <XCircle className="h-3.5 w-3.5 text-rose-400" />
+                          )}
+                          {check.id}
+                        </span>
+                        <Badge tone={check.ok ? "emerald" : "rose"}>
+                          {check.ok ? "OK" : "FAIL"}
+                        </Badge>
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-400">{check.summary}</p>
+                    </div>
+                  ))}
+                </div>
+
+                {doctor.diskUsage && (
+                  <div className="rounded-lg border border-slate-800 bg-[#090d16] p-3.5">
+                    <div className="mb-2 flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 font-medium text-slate-200">
+                        <HardDrive className="h-3.5 w-3.5 text-sky-400" /> Disk &amp; Docker Storage
+                      </span>
+                      <span className="font-mono text-slate-300">
+                        {doctor.diskUsage.usedPercent.toFixed(1)}% used (
+                        {formatBytes(doctor.diskUsage.freeDiskBytes)} free)
+                      </span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        style={{ width: `${Math.min(100, doctor.diskUsage.usedPercent)}%` }}
+                        className={
+                          doctor.diskUsage.usedPercent >= 80
+                            ? "h-full bg-amber-400"
+                            : "h-full bg-sky-400"
+                        }
+                      />
+                    </div>
                   </div>
+                )}
+              </>
+            )}
+          </Panel>
+
+          {/* Offsite Backups (restic) & Alert Webhooks */}
+          <Panel className="space-y-5 p-5">
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                  <Database className="h-4 w-4 text-sky-400" />
+                  <span>Offsite Backups (restic)</span>
+                </div>
+                <Badge tone={configuredSet.has("restic_password") ? "emerald" : "neutral"}>
+                  {configuredSet.has("restic_password") ? "Password Set" : "Not Set"}
+                </Badge>
+              </div>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={backupEnabled}
+                  onChange={(e) => setBackupEnabled(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-600 accent-sky-500"
+                />
+                <span>
+                  Enable nightly encrypted restic backups (excludes previews &amp; master.key)
+                </span>
+              </label>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <Select
+                  value={backupProvider}
+                  onChange={(e) =>
+                    setBackupProvider(e.target.value as SystemConfig["backupConfig"]["provider"])
+                  }
+                >
+                  <option value="local">Local</option>
+                  <option value="s3">S3</option>
+                  <option value="r2">Cloudflare R2</option>
+                  <option value="b2">Backblaze B2</option>
+                  <option value="sftp">SFTP</option>
+                </Select>
+                <Input
+                  placeholder="Repository URL (s3:https://...)"
+                  value={backupRepoUrl}
+                  onChange={(e) => setBackupRepoUrl(e.target.value)}
+                />
+                <Input
+                  type="number"
+                  min={1}
+                  max={3650}
+                  placeholder="Retention days"
+                  value={backupRetentionDays}
+                  onChange={(e) => setBackupRetentionDays(e.target.value)}
+                />
+              </div>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <Input
+                  type="password"
+                  placeholder="Restic password (write-only)"
+                  value={resticPassword}
+                  onChange={(e) => setResticPassword(e.target.value)}
+                />
+                <Input
+                  type="password"
+                  placeholder="S3/R2 Access Key ID"
+                  value={resticAwsKeyId}
+                  onChange={(e) => setResticAwsKeyId(e.target.value)}
+                />
+                <Input
+                  type="password"
+                  placeholder="S3/R2 Secret Access Key"
+                  value={resticAwsSecret}
+                  onChange={(e) => setResticAwsSecret(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="space-y-3 border-t border-slate-800 pt-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                  <Bell className="h-4 w-4 text-amber-400" />
+                  <span>Alert Webhooks &amp; Extension Token</span>
                 </div>
                 <Button
                   size="sm"
-                  variant="danger"
+                  variant="secondary"
                   disabled={busy}
-                  onClick={() => handleRevokeCliToken(tok.id)}
+                  onClick={() => void handleSendTestAlert()}
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>Revoke</span>
+                  <Zap className="h-3.5 w-3.5" />
+                  <span>Send Test Alert</span>
                 </Button>
               </div>
-            ))}
-          </div>
-        )}
-      </Panel>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={alertEnabled}
+                  onChange={(e) => setAlertEnabled(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-600 accent-sky-500"
+                />
+                <span>
+                  Notify on deploy failures, backup failures, 5xx bursts, and security findings
+                </span>
+              </label>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Input
+                  type="url"
+                  placeholder="Discord, Telegram, ntfy, or JSON webhook URL"
+                  value={alertWebhookUrl}
+                  onChange={(e) => setAlertWebhookUrl(e.target.value)}
+                />
+                <Input
+                  type="password"
+                  placeholder="Ship Chrome Extension feedback token (write-only)"
+                  value={feedbackApiToken}
+                  onChange={(e) => setFeedbackApiToken(e.target.value)}
+                />
+              </div>
+            </div>
 
-      {/* Go Live on a Domain Modal */}
+            <div className="flex justify-end border-t border-slate-800 pt-4">
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={busy}
+                data-testid="save-settings-button"
+              >
+                <KeyRound className="h-4 w-4" />
+                <span>{busy ? "Saving..." : "Save Settings"}</span>
+              </Button>
+            </div>
+          </Panel>
+
+          {/* Authorized CLI Devices + Self-Upgrade */}
+          <div className="grid gap-5 lg:grid-cols-2">
+            <Panel className="p-5">
+              <div className="mb-3 flex items-center gap-2">
+                <Terminal className="h-4 w-4 text-sky-400" />
+                <h3 className="text-sm font-semibold text-white">Authorized CLI Devices</h3>
+              </div>
+              {cliTokens.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No CLI devices authorized yet. Run{" "}
+                  <span className="font-mono">dockyard init</span> on your workstation to pair via{" "}
+                  <span className="font-mono">/cli-auth</span>.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-800 rounded-lg border border-slate-800 bg-[#090d16]">
+                  {cliTokens.map((tok) => (
+                    <div
+                      key={tok.id}
+                      className="flex items-center justify-between px-3.5 py-2.5 text-xs"
+                    >
+                      <div>
+                        <div className="font-medium text-slate-200">{tok.name}</div>
+                        <div className="font-mono text-[11px] text-slate-500">
+                          used {formatRelativeTime(tok.lastUsedAt)}
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        disabled={busy}
+                        onClick={() => void handleRevokeCliToken(tok.id)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Panel>
+
+            <Panel className="p-5">
+              <div className="mb-2 flex items-center gap-2">
+                <ArrowUpCircle className="h-4 w-4 text-sky-400" />
+                <h3 className="text-sm font-semibold text-white">Control-Plane Self-Upgrade</h3>
+              </div>
+              <p className="text-xs text-slate-400">
+                Backs up <span className="font-mono">factory.db</span>, pulls the target image,
+                checks <span className="font-mono">/healthz</span>, and rolls back on failure.
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Input
+                  value={targetImage}
+                  onChange={(e) => setTargetImage(e.target.value)}
+                  className="flex-1 font-mono text-xs"
+                />
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy}
+                  onClick={() => void handleUpgrade()}
+                >
+                  Upgrade
+                </Button>
+              </div>
+            </Panel>
+          </div>
+        </div>
+      </form>
+
+      {/* Go Live on a Domain Modal (1 single CF API token input) */}
       <Modal
         open={showGoLiveModal}
         title="Go Live on Your Domain"
-        subtitle="Upgrade from Local Mode (*.localhost) to Cloudflare Tunnel & Zero Trust Access without losing any apps."
+        subtitle="Upgrade from Local Mode (*.localhost) to Cloudflare Tunnel & Zero Trust Access."
         onClose={() => setShowGoLiveModal(false)}
       >
         <form onSubmit={handleGoLiveSubmit} className="space-y-4">
@@ -674,17 +850,6 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
               required
             />
           </div>
-          <div>
-            <label htmlFor="golive-aud" className="mb-1 block text-xs text-slate-300">
-              Cloudflare Access AUD (optional)
-            </label>
-            <Input
-              id="golive-aud"
-              placeholder="Optional Access Application Audience Tag"
-              value={goLiveAccessAud}
-              onChange={(e) => setGoLiveAccessAud(e.target.value)}
-            />
-          </div>
 
           {ztActivationUrl && (
             <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
@@ -710,6 +875,40 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
             </Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Recovery Key Modal */}
+      <Modal
+        open={showRecoveryModal}
+        title="Vault Recovery Key"
+        subtitle="Save this key offline now; it is permanently sealed once confirmed."
+        onClose={() => setShowRecoveryModal(false)}
+      >
+        <div className="space-y-4">
+          {recoveryKey && (
+            <>
+              <div className="flex items-center justify-between text-xs text-slate-400">
+                <span>Master age private key</span>
+                <CopyButton text={recoveryKey} label="Copy Key" />
+              </div>
+              <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs text-emerald-300 select-all">
+                {recoveryKey}
+              </pre>
+            </>
+          )}
+          <div className="flex justify-end gap-2 pt-2">
+            <Button variant="ghost" onClick={() => setShowRecoveryModal(false)}>
+              Later
+            </Button>
+            <Button
+              variant="emerald"
+              disabled={busy}
+              onClick={() => void handleConfirmRecoveryKey()}
+            >
+              I saved it safely
+            </Button>
+          </div>
+        </div>
       </Modal>
     </div>
   );

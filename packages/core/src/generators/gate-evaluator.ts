@@ -1,6 +1,6 @@
 import type { PentestFindingStatus, PentestSeverity } from "../pentest/types.ts";
 import type { AppAccessLevel, AppAccessSpec } from "../schema/app-yaml.ts";
-import type { WorkflowMode } from "../schema/config.ts";
+import type { DeployGate } from "../schema/config.ts";
 
 const VISIBILITY_RANK: Record<AppAccessLevel, number> = {
   private: 0,
@@ -68,7 +68,7 @@ export interface MainBranchGateInput {
   commitSha: string;
   verifiedPrMerge: boolean;
   ciChecksPassed: boolean;
-  workflowMode: WorkflowMode;
+  deployGate: DeployGate;
   exposureWidened: boolean;
   exposureApproved: boolean;
   missingEnvVars: readonly string[];
@@ -84,13 +84,13 @@ export function evaluateMainBranchGate(input: MainBranchGateInput): MainBranchGa
   const blockingReasons: GateBlocker[] = [];
 
   if (!input.verifiedPrMerge) {
-    const modeHint =
-      input.workflowMode === "maker"
-        ? 'Use the "Ship it" flow in Dockyard HQ or merge a GitHub pull request'
+    const gateHint =
+      input.deployGate === "fast"
+        ? 'Use "Deploy" in Dockyard HQ (or `dockyard deploy`) or merge a GitHub pull request'
         : "Open and merge a pull request into main";
     blockingReasons.push({
       code: "UNVERIFIED_MAIN_COMMIT",
-      message: `Commit ${input.commitSha.slice(0, 8)} on main is not from a verified PR merge. ${modeHint}.`,
+      message: `Commit ${input.commitSha.slice(0, 8)} on main is not from a verified PR merge. ${gateHint}.`,
     });
   }
 
