@@ -45,6 +45,9 @@ export interface CaddyRoute {
 
 export interface CaddyHttpServer {
   listen: string[];
+  automatic_https?: {
+    disable?: boolean;
+  };
   routes: CaddyRoute[];
   logs?: {
     default_logger_name: string;
@@ -334,6 +337,9 @@ export function generateCaddyConfig(input: CaddyConfigInput): CaddyJsonConfig {
   const servers: Record<string, CaddyHttpServer> = {
     dockyard_http: {
       listen: [":8080"],
+      automatic_https: {
+        disable: true,
+      },
       routes,
       logs: {
         default_logger_name: "dockyard_access",
