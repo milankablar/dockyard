@@ -1,0 +1,23 @@
+{
+  admin off
+  auto_https off
+}
+
+:8080 {
+  root * /srv
+  encode zstd gzip
+
+  handle /healthz {
+    header Content-Type "application/json; charset=utf-8"
+    header Cache-Control "no-store"
+    respond `{"ok":true,"sha":"{$DOCKYARD_COMMIT:dev}"}` 200
+  }
+
+  handle {
+    header X-Content-Type-Options "nosniff"
+    header Referrer-Policy "strict-origin-when-cross-origin"
+    header X-Frame-Options "SAMEORIGIN"
+    try_files {path} /index.html
+    file_server
+  }
+}

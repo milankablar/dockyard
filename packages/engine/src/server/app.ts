@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import {
   type AgeVault,
@@ -105,6 +105,8 @@ export interface DockyardServerDeps {
   keysDir: string;
   workspacesDir?: string;
   hqDistDir?: string;
+  startersDir?: string;
+  guidesDir?: string;
   version?: string;
   commitSha?: string;
   jwksOverride?: JwksDocument;
@@ -203,9 +205,80 @@ function createStarterWorkspace(
   opts: {
     templateId?: "web" | "app";
     archetype?: "game" | "tool" | "website" | "custom";
+    visibility?: "private" | "gated";
+    startersDir?: string;
+    guidesDir?: string;
   } = {},
 ): void {
   mkdirSync(workspaceDir, { recursive: true });
+  const templateId = opts.templateId ?? (dbType === "sqlite" ? "app" : "web");
+  const archetype = opts.archetype ?? "custom";
+  const effectiveDb = templateId === "web" ? "none" : dbType;
+  const defaultPort = templateId === "web" ? 8080 : 3000;
+
+  const startersRoot = opts.startersDir ?? process.env.DOCKYARD_STARTERS_DIR;
+  const guidesRoot = opts.guidesDir ?? process.env.DOCKYARD_GUIDES_DIR;
+  const templateDir = startersRoot ? join(startersRoot, templateId) : null;
+
+  if (templateDir && existsSync(templateDir)) {
+    cpSync(templateDir, workspaceDir, {
+      recursive: true,
+      force: true,
+      filter: (src) => !src.includes("node_modules") && !src.includes(`${sep}dist`),
+    });
+
+    // Stamp package.json name if present
+    const pkgPath = join(workspaceDir, "package.json");
+    if (existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as Record<string, unknown>;
+        pkg.name = slug;
+        writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
+      } catch {
+        // Leave starter package.json untouched if non-standard
+      }
+    }
+
+    // Stamp app.yaml with requested slug, db, visibility, and template metadata
+    const appYamlPath = join(workspaceDir, "app.yaml");
+    const existingYaml = existsSync(appYamlPath)
+      ? parseAppYaml(readFileSync(appYamlPath, "utf8"))
+      : null;
+    const stampedYaml = serializeAppYaml({
+      schema: 1,
+      name: slug,
+      runtime: {
+        port: existingYaml?.runtime.port ?? defaultPort,
+        healthcheck: existingYaml?.runtime.healthcheck ?? "/healthz",
+        db: effectiveDb,
+        memory: existingYaml?.runtime.memory ?? (templateId === "web" ? "128m" : "512m"),
+      },
+      env: existingYaml?.env ?? { required: [], optional: [] },
+      access: {
+        default: opts.visibility ?? "private",
+        public_paths: [],
+        protected_paths: [],
+      },
+      template: {
+        id: templateId,
+        archetype,
+      },
+    });
+    writeFileSync(appYamlPath, stampedYaml, "utf8");
+
+    // Copy matching craft guide into docs/CRAFT.md when guidesDir is available
+    if (guidesRoot && existsSync(guidesRoot)) {
+      const guideFilename =
+        archetype === "game" ? "game.md" : archetype === "custom" ? "custom.md" : "app.md";
+      const guideSource = join(guidesRoot, guideFilename);
+      if (existsSync(guideSource)) {
+        mkdirSync(join(workspaceDir, "docs"), { recursive: true });
+        writeFileSync(join(workspaceDir, "docs", "CRAFT.md"), readFileSync(guideSource, "utf8"));
+      }
+    }
+    return;
+  }
+
   const appYaml = serializeAppYaml({
     schema: 1,
     name: slug,
@@ -216,10 +289,10 @@ function createStarterWorkspace(
       memory: "256m",
     },
     env: { required: [], optional: [] },
-    access: { default: "private", public_paths: [], protected_paths: [] },
+    access: { default: opts.visibility ?? "private", public_paths: [], protected_paths: [] },
     template: {
-      id: opts.templateId ?? (dbType === "sqlite" ? "app" : "web"),
-      archetype: opts.archetype ?? "custom",
+      id: templateId,
+      archetype,
     },
   });
   writeFileSync(join(workspaceDir, "app.yaml"), appYaml, "utf8");
@@ -473,7 +546,8 @@ export function createDockyardServer(deps: DockyardServerDeps) {
   const logger = deps.logger ?? createNoopLogger();
   const startedAtMs = clock.now().getTime();
   const version = deps.version ?? "0.1.0";
-  const commitSha = deps.commitSha ?? process.env.SOURCE_COMMIT ?? "dev";
+  const commitSha =
+    deps.commitSha ?? process.env.DOCKYARD_COMMIT ?? process.env.SOURCE_COMMIT ?? "dev";
   const workspacesDir = deps.workspacesDir ?? join(deps.dataDir, "workspaces");
   const uploadsDir = join(deps.dataDir, "uploads");
   const wakeFetcher = deps.wakeFetcher ?? fetch;
@@ -1347,6 +1421,9 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       createStarterWorkspace(workspaceDir, body.slug, body.db, {
         templateId: body.templateId,
         archetype: body.archetype,
+        visibility: body.visibility,
+        startersDir: deps.startersDir,
+        guidesDir: deps.guidesDir,
       });
 
       const starterYaml = parseAppYaml(readFileSync(join(workspaceDir, "app.yaml"), "utf8"));

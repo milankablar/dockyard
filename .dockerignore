@@ -1,0 +1,16 @@
+.git
+node_modules
+packages/*/node_modules
+packages/hq/dist
+packages/cli/dist
+starters/*/node_modules
+starters/*/dist
+starters/*/dist-server
+tests
+coverage
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.tsbuildinfo

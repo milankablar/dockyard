@@ -1,0 +1,17 @@
+schema: 1
+name: my-web-app
+runtime:
+  port: 8080
+  healthcheck: /healthz
+  db: none
+  memory: 128m
+env:
+  required: []
+  optional: []
+access:
+  default: private
+  public_paths: []
+  protected_paths: []
+template:
+  id: web
+  archetype: website

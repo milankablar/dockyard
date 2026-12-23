@@ -41,9 +41,10 @@ export interface BootDockyardOptions {
  * Production control-plane entrypoint supporting:
  * - `--upgrade` (ephemeral self-upgrade sidecar mode)
  * - `--unlock` (break-glass owner recovery & fresh setup token minting)
+ * - `--setup-token` (mint/print a fresh 15-minute Setup Wizard URL while pre-setup)
  * - Normal control-plane boot (`Bun.serve`, SQLite WAL init, `AgeVault` auto-keygen
- *   in isolated `DOCKYARD_KEYS_DIR`, Quick Tunnel if needed, Caddy event watcher,
- *   and background maintenance timers)
+ *   in isolated `DOCKYARD_KEYS_DIR`, initial Caddy Unix-socket config push,
+ *   Quick Tunnel if needed, Caddy event watcher, and background maintenance timers)
  */
 export async function startDockyardControlPlane(options: BootDockyardOptions = {}) {
   const argv = options.argv ?? process.argv.slice(2);
@@ -55,8 +56,12 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
   const caddyAdminSocket = env.DOCKYARD_CADDY_ADMIN_SOCKET ?? "unix//run/caddy/admin.sock";
   const caddyAccessLogPath = env.DOCKYARD_CADDY_ACCESS_LOG ?? "/var/log/caddy/access.log";
   const hqDistDir = env.DOCKYARD_HQ_DIST_DIR;
+  const startersDir = env.DOCKYARD_STARTERS_DIR;
+  const guidesDir = env.DOCKYARD_GUIDES_DIR;
+  const httpPort = Number.parseInt(env.DOCKYARD_HTTP_PORT ?? "8080", 10) || 8080;
   const port = Number.parseInt(env.PORT ?? env.DOCKYARD_PORT ?? "3000", 10);
   const host = env.DOCKYARD_HOST ?? "0.0.0.0";
+  const commitSha = env.DOCKYARD_COMMIT ?? env.SOURCE_COMMIT ?? "dev";
 
   const clock = createSystemClock();
   const docker = new UnixSocketDockerAdapter({ socketPath: dockerSocket, diskUsagePath: dataDir });
@@ -114,9 +119,45 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
       );
     }
     const minted = await mintSetupToken(dbHandle.db, clock, 15);
+    const localUrl = `http://hq.localhost:${httpPort}/setup?token=${minted.token}`;
     console.log(`[dockyard] Break-glass unlock token (valid 15m): ${minted.token}`);
+    console.log(`[dockyard] Local unlock URL: ${localUrl}`);
     dbHandle.close();
-    return { mode: "unlock" as const, token: minted.token, expiresAt: minted.expiresAt };
+    return { mode: "unlock" as const, token: minted.token, expiresAt: minted.expiresAt, localUrl };
+  }
+
+  // Mode 3: `--setup-token` prints/mints a fresh 15-minute Setup Wizard URL while pre-setup
+  if (argv.includes("--setup-token")) {
+    const setupState = await getSetupState(dbHandle.db);
+    if (setupState.setupComplete) {
+      console.log(
+        "[dockyard] Setup is already complete. Use `dockyard --unlock` for break-glass recovery.",
+      );
+      dbHandle.close();
+      return { mode: "setup-token" as const, alreadyComplete: true };
+    }
+    const minted = await mintSetupToken(dbHandle.db, clock, 15);
+    const localUrl = `http://hq.localhost:${httpPort}/setup?token=${minted.token}`;
+    const tempCloudflared = new CloudflaredManager({ docker, vault });
+    const qtStatus = await tempCloudflared.getStatus().catch(() => null);
+    const quickTunnelUrl = qtStatus?.quickTunnelUrl
+      ? `${qtStatus.quickTunnelUrl}/setup?token=${minted.token}`
+      : null;
+
+    console.log(`[dockyard] Setup Wizard token (valid 15m, expires ${minted.expiresAt})`);
+    console.log(`[dockyard] Local Setup URL:        ${localUrl}`);
+    if (quickTunnelUrl) {
+      console.log(`[dockyard] Quick Tunnel Setup URL: ${quickTunnelUrl}`);
+    }
+    dbHandle.close();
+    return {
+      mode: "setup-token" as const,
+      alreadyComplete: false,
+      token: minted.token,
+      expiresAt: minted.expiresAt,
+      localUrl,
+      quickTunnelUrl,
+    };
   }
 
   const sysCfg = await getSystemConfig(dbHandle.db);
@@ -167,6 +208,8 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
       mode: sysCfg.mode,
       domain: sysCfg.domain,
       lanDirect: sysCfg.lanDirect,
+      syncSystemConfigFromDb: true,
+      dockyardUpstream: env.DOCKYARD_UPSTREAM ?? `dockyard:${port}`,
       caddyAdminSocket,
       caddyAccessLogPath,
       dataDir,
@@ -242,20 +285,6 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
     clock,
   });
 
-  // Mint setup token & optionally boot Minute 0 Quick Tunnel if setup is not complete
-  if (!setupState.setupComplete) {
-    const minted = await mintSetupToken(dbHandle.db, clock, 15);
-    console.log(`[dockyard] Setup Wizard token (valid 15m): ${minted.token}`);
-    if (env.DOCKYARD_QUICK_TUNNEL !== "false" && sysCfg.mode !== "local") {
-      cloudflared
-        .startQuickTunnel()
-        .then((qt) => {
-          console.log(`[dockyard] Setup Wizard Quick Tunnel: ${qt.quickTunnelUrl}/setup`);
-        })
-        .catch(() => {});
-    }
-  }
-
   const { app } = createDockyardServer({
     db: dbHandle.db,
     vault,
@@ -276,8 +305,66 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
     clock,
     dataDir,
     keysDir,
+    commitSha,
+    startersDir: startersDir && existsSync(startersDir) ? startersDir : undefined,
+    guidesDir: guidesDir && existsSync(guidesDir) ? guidesDir : undefined,
     hqDistDir: hqDistDir && existsSync(hqDistDir) ? hqDistDir : undefined,
   });
+
+  // Start HTTP server before pushing Caddy routes so dockyard:3000 is immediately reachable
+  const server = Bun.serve({
+    hostname: host,
+    port,
+    fetch: app.fetch,
+  });
+
+  console.log(`[dockyard] Control plane listening on http://${host}:${server.port}`);
+
+  // Push initial Caddy config over Unix socket (retry briefly while dockyard-caddy boots)
+  let caddySynced = false;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (await caddy.healthCheck()) {
+      try {
+        await deployEngine.syncCaddyConfig();
+        caddySynced = true;
+        console.log("[dockyard] Loaded initial Caddy configuration over Unix socket");
+      } catch (error) {
+        console.warn(
+          "[dockyard] Initial Caddy config load failed:",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      break;
+    }
+    await Bun.sleep(250);
+  }
+  if (!caddySynced) {
+    console.warn("[dockyard] Caddy Unix socket not reachable at boot; watcher will sync on start");
+  }
+
+  // Mint setup token & optionally boot Minute 0 Quick Tunnel if setup is not complete
+  if (!setupState.setupComplete) {
+    const minted = await mintSetupToken(dbHandle.db, clock, 15);
+    const localSetupUrl = `http://hq.localhost:${httpPort}/setup?token=${minted.token}`;
+    console.log("====================================================================");
+    console.log("  Dockyard Setup Wizard Ready (token valid 15m)");
+    console.log(`  Local:        ${localSetupUrl}`);
+    console.log("  Refresh link: docker exec dockyard bun run /app/server.js --setup-token");
+    console.log("====================================================================");
+    if (env.DOCKYARD_QUICK_TUNNEL !== "false") {
+      cloudflared
+        .startQuickTunnel()
+        .then((qt) => {
+          console.log(`  Quick Tunnel: ${qt.quickTunnelUrl}/setup?token=${minted.token}`);
+        })
+        .catch((error) => {
+          console.warn(
+            "[dockyard] Quick Tunnel unavailable (continuing with local setup URL):",
+            error instanceof Error ? error.message : String(error),
+          );
+        });
+    }
+  }
 
   // Start Caddy Docker event watcher & background timers
   const caddyWatcher = deployEngine.startCaddyWatcher();
@@ -320,14 +407,6 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
       24 * 60 * 60 * 1000,
     ),
   ];
-
-  const server = Bun.serve({
-    hostname: host,
-    port,
-    fetch: app.fetch,
-  });
-
-  console.log(`[dockyard] Control plane listening on http://${host}:${server.port}`);
 
   const stop = () => {
     for (const timer of timers) {

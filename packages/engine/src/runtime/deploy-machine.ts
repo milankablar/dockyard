@@ -22,9 +22,11 @@ import {
   generateCaddyConfig,
   type Logger,
   parseMemoryBytes,
+  parseSystemConfig,
   pentestFindings,
   pentestRuns,
   safeParseAppYaml,
+  settings,
 } from "@dockyard/core";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import type { EngineCaddyAdapter } from "../adapters/caddy.ts";
@@ -52,6 +54,11 @@ export interface DeployEngineConfig {
   mode: DockyardMode;
   domain: string;
   lanDirect?: boolean;
+  /**
+   * When true, `syncCaddyConfig()` dynamically reads live mode, domain, lanDirect,
+   * and setupComplete from SQLite `settings` on every reload.
+   */
+  syncSystemConfigFromDb?: boolean;
   dockyardUpstream?: string;
   caddyContainerName?: string;
   caddyAdminSocket?: string;
@@ -215,6 +222,7 @@ export class DeployEngine {
       | "mode"
       | "domain"
       | "lanDirect"
+      | "syncSystemConfigFromDb"
       | "dockyardUpstream"
       | "caddyContainerName"
       | "caddyAdminSocket"
@@ -247,6 +255,7 @@ export class DeployEngine {
       mode: deps.config.mode,
       domain: deps.config.domain,
       lanDirect: deps.config.lanDirect ?? false,
+      syncSystemConfigFromDb: deps.config.syncSystemConfigFromDb ?? false,
       dockyardUpstream: deps.config.dockyardUpstream ?? "dockyard:3000",
       caddyContainerName: deps.config.caddyContainerName ?? "dockyard-caddy",
       caddyAdminSocket: deps.config.caddyAdminSocket ?? "unix//run/caddy/admin.sock",
@@ -1711,10 +1720,38 @@ export class DeployEngine {
       });
     }
 
+    let effectiveMode = this.config.mode;
+    let effectiveDomain = this.config.domain;
+    let effectiveLanDirect = this.config.lanDirect;
+    let setupComplete = true;
+
+    if (this.config.syncSystemConfigFromDb) {
+      const [sysRow, setupRow] = await Promise.all([
+        this.db.query.settings.findFirst({ where: eq(settings.key, "system.config") }),
+        this.db.query.settings.findFirst({ where: eq(settings.key, "setup.state") }),
+      ]);
+      if (sysRow) {
+        const parsedSys = parseJsonOrNull<unknown>(sysRow.valueJson);
+        if (parsedSys) {
+          const validSys = parseSystemConfig(parsedSys);
+          effectiveMode = validSys.mode;
+          effectiveDomain = validSys.domain;
+          effectiveLanDirect = validSys.lanDirect;
+        }
+      }
+      if (setupRow) {
+        const parsedSetup = parseJsonOrNull<{ setupComplete?: boolean }>(setupRow.valueJson);
+        setupComplete = Boolean(parsedSetup?.setupComplete);
+      } else {
+        setupComplete = false;
+      }
+    }
+
     const config = generateCaddyConfig({
-      mode: this.config.mode,
-      domain: this.config.domain,
-      lanDirect: this.config.lanDirect,
+      mode: effectiveMode,
+      domain: effectiveDomain,
+      lanDirect: effectiveLanDirect,
+      setupComplete,
       dockyardUpstream: this.config.dockyardUpstream,
       adminSocketPath: this.config.caddyAdminSocket,
       accessLogPath: this.config.caddyAccessLogPath,

@@ -30,6 +30,12 @@ export interface CaddyConfigInput {
   mode: DockyardMode;
   domain: string;
   lanDirect?: boolean;
+  /**
+   * When false (Minute 0 pre-setup), adds a catch-all fallback route forwarding
+   * unmatched hosts (such as `*.trycloudflare.com` Quick Tunnels and `hq.localhost`)
+   * directly to Dockyard HQ's Setup Wizard. Defaults to true.
+   */
+  setupComplete?: boolean;
   dockyardUpstream?: string;
   adminSocketPath?: string;
   accessLogPath?: string;
@@ -322,6 +328,21 @@ function buildPreviewRoute(
   };
 }
 
+function buildPreSetupFallbackRoute(dockyardUpstream: string): CaddyRoute {
+  return {
+    handle: [
+      stripIdentityHeadersHandler(),
+      securityHeadersHandler(),
+      {
+        handler: "reverse_proxy",
+        upstreams: [{ dial: dockyardUpstream }],
+        flush_interval: -1,
+      },
+    ],
+    terminal: true,
+  };
+}
+
 export function generateCaddyConfig(input: CaddyConfigInput): CaddyJsonConfig {
   const domain = input.mode === "local" ? "localhost" : input.domain.trim().toLowerCase();
   const dockyardUpstream = input.dockyardUpstream ?? "dockyard:3000";
@@ -333,6 +354,10 @@ export function generateCaddyConfig(input: CaddyConfigInput): CaddyJsonConfig {
     ...input.apps.map((app) => buildAppRoute(app, domain, dockyardUpstream)),
     ...input.previews.map((preview) => buildPreviewRoute(preview, domain, dockyardUpstream)),
   ];
+
+  if (input.setupComplete === false) {
+    routes.push(buildPreSetupFallbackRoute(dockyardUpstream));
+  }
 
   const servers: Record<string, CaddyHttpServer> = {
     dockyard_http: {
