@@ -11,6 +11,7 @@ import {
   deployments,
   evaluateAccessPolicy,
   type JwksDocument,
+  matchesRoutePattern,
   parseSystemConfig,
   type SystemConfig,
   settings,
@@ -23,6 +24,7 @@ export const SETTINGS_SYSTEM_CONFIG = "system.config";
 export const SETTINGS_SETUP_STATE = "setup.state";
 export const SETTINGS_SETUP_TOKEN = "setup.token";
 export const SETTINGS_CF_ACCESS_AUD = "system.cloudflare_access_aud";
+export const SETTINGS_CF_ACCESS_AUD_BY_HOST = "system.cloudflare_access_aud_by_host";
 export const SETTINGS_CLI_TOKENS = "auth.cli_tokens";
 export const SETTINGS_CLI_DEVICE_CODES = "auth.cli_device_codes";
 
@@ -39,9 +41,15 @@ export interface SetupState {
   completedAt: string | null;
 }
 
+export interface StoredSetupTokenEntry {
+  tokenHash: string;
+  expiresAt: string;
+}
+
 export interface StoredSetupToken {
   tokenHash: string;
   expiresAt: string;
+  tokens?: StoredSetupTokenEntry[];
 }
 
 export interface StoredCliToken {
@@ -153,7 +161,9 @@ export async function getSetupState(db: DockyardDb): Promise<SetupState> {
 
 /**
  * Generates a 256-bit setup token valid for 15 minutes.
- * Stores only its SHA-256 hash in SQLite; returns the plaintext once for boot logs / CLI.
+ * Stores only SHA-256 hashes in SQLite (retaining up to 4 active unexpired tokens so
+ * running `dockyard --setup-token` during boot does not invalidate the boot Quick Tunnel link);
+ * returns the plaintext once for boot logs / CLI.
  */
 export async function mintSetupToken(
   db: DockyardDb,
@@ -161,13 +171,45 @@ export async function mintSetupToken(
   ttlMinutes = 15,
 ): Promise<{ token: string; expiresAt: string }> {
   const token = `dks_${randomBytes(32).toString("hex")}`;
-  const expiresAt = new Date(clock.now().getTime() + ttlMinutes * 60 * 1000).toISOString();
+  const nowMs = clock.now().getTime();
+  const expiresAt = new Date(nowMs + ttlMinutes * 60 * 1000).toISOString();
+  const tokenHash = sha256Hex(token);
+
+  const existing = await getSettingJson<StoredSetupToken>(db, SETTINGS_SETUP_TOKEN);
+  const previousEntries: StoredSetupTokenEntry[] = [];
+  if (existing) {
+    if (Array.isArray(existing.tokens)) {
+      previousEntries.push(...existing.tokens);
+    } else if (existing.tokenHash) {
+      previousEntries.push({ tokenHash: existing.tokenHash, expiresAt: existing.expiresAt });
+    }
+  }
+
+  const activeEntries = previousEntries
+    .filter((entry) => {
+      const expMs = Date.parse(entry.expiresAt);
+      return Boolean(entry.tokenHash) && !Number.isNaN(expMs) && nowMs < expMs;
+    })
+    .slice(-3);
+
+  activeEntries.push({ tokenHash, expiresAt });
+
   const stored: StoredSetupToken = {
-    tokenHash: sha256Hex(token),
+    tokenHash,
     expiresAt,
+    tokens: activeEntries,
   };
   await setSettingJson(db, SETTINGS_SETUP_TOKEN, stored, clock.nowIso());
   return { token, expiresAt };
+}
+
+export async function clearSetupTokens(db: DockyardDb, nowIso: string): Promise<void> {
+  await setSettingJson(
+    db,
+    SETTINGS_SETUP_TOKEN,
+    { tokenHash: "", expiresAt: "1970-01-01T00:00:00.000Z", tokens: [] },
+    nowIso,
+  );
 }
 
 export async function verifySetupToken(
@@ -183,11 +225,25 @@ export async function verifySetupToken(
   if (!stored) {
     return false;
   }
-  const expMs = Date.parse(stored.expiresAt);
-  if (Number.isNaN(expMs) || clock.now().getTime() >= expMs) {
-    return false;
+  const nowMs = clock.now().getTime();
+  const entries: StoredSetupTokenEntry[] =
+    Array.isArray(stored.tokens) && stored.tokens.length > 0
+      ? stored.tokens
+      : stored.tokenHash
+        ? [{ tokenHash: stored.tokenHash, expiresAt: stored.expiresAt }]
+        : [];
+
+  const candidateHash = sha256Hex(trimmed);
+  for (const entry of entries) {
+    const expMs = Date.parse(entry.expiresAt);
+    if (!entry.tokenHash || Number.isNaN(expMs) || nowMs >= expMs) {
+      continue;
+    }
+    if (timingSafeEqualStrings(candidateHash, entry.tokenHash)) {
+      return true;
+    }
   }
-  return timingSafeEqualStrings(sha256Hex(trimmed), stored.tokenHash);
+  return false;
 }
 
 export async function issueCliToken(
@@ -464,6 +520,58 @@ function normalizeHost(raw: string | null | undefined): string {
   return colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed;
 }
 
+export async function resolveExpectedCfAccessAud(
+  db: DockyardDb,
+  host: string,
+  uri: string,
+  domain: string,
+): Promise<string | null> {
+  const audByHost = await getSettingJson<Record<string, string>>(
+    db,
+    SETTINGS_CF_ACCESS_AUD_BY_HOST,
+  );
+  if (audByHost && typeof audByHost === "object") {
+    const cleanHost = host.trim().toLowerCase();
+    // 1. Check path-scoped Access apps first (e.g. `site.example.com/admin/*`)
+    let bestPathAud: { patternLen: number; aud: string } | null = null;
+    for (const [pattern, aud] of Object.entries(audByHost)) {
+      if (!aud) {
+        continue;
+      }
+      const slashIdx = pattern.indexOf("/");
+      if (slashIdx <= 0) {
+        continue;
+      }
+      const patHost = pattern.slice(0, slashIdx).toLowerCase();
+      const patPath = pattern.slice(slashIdx);
+      if (patHost === cleanHost && matchesRoutePattern(uri, patPath)) {
+        if (!bestPathAud || patPath.length > bestPathAud.patternLen) {
+          bestPathAud = { patternLen: patPath.length, aud };
+        }
+      }
+    }
+    if (bestPathAud) {
+      return bestPathAud.aud;
+    }
+
+    // 2. Exact host match (e.g. `photos.example.com`, `hq.example.com`, `pr-7--photos.example.com`)
+    if (audByHost[cleanHost]) {
+      return audByHost[cleanHost];
+    }
+
+    // 3. Wildcard draft preview match (`draft--*.<domain>`)
+    const cleanDomain = domain.trim().toLowerCase();
+    if (cleanHost.startsWith("draft--") && cleanHost.endsWith(`.${cleanDomain}`)) {
+      const wildcardKey = `draft--*.${cleanDomain}`;
+      if (audByHost[wildcardKey]) {
+        return audByHost[wildcardKey];
+      }
+    }
+  }
+
+  return getSettingJson<string>(db, SETTINGS_CF_ACCESS_AUD);
+}
+
 export async function evaluateForwardAuthRequest(
   input: ForwardAuthEvalInput,
 ): Promise<ForwardAuthEvalResult> {
@@ -486,7 +594,7 @@ export async function evaluateForwardAuthRequest(
 
   // Cloudflare mode: verify JWT if provided (may still allow public_paths if absent)
   const teamDomain = sysCfg.cloudflareTeamDomain;
-  const expectedAudience = await getSettingJson<string>(input.db, SETTINGS_CF_ACCESS_AUD);
+  const expectedAudience = await resolveExpectedCfAccessAud(input.db, host, uri, sysCfg.domain);
 
   let verifiedEmail: string | null = null;
   let jwtFailureReason: string | null = null;

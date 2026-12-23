@@ -40,7 +40,9 @@ COPY --from=builder /src/packages/hq/dist /app/hq
 COPY starters /app/starters
 COPY guides /app/guides
 
-RUN mkdir -p /data /keys /run/caddy /var/log/caddy
+RUN mkdir -p /data /keys /run/caddy /var/log/caddy \
+  && printf '#!/bin/sh\nexec bun run /app/server.js "$@"\n' > /usr/local/bin/dockyard \
+  && chmod +x /usr/local/bin/dockyard
 
 ENV NODE_ENV=production \
   PORT=3000 \
@@ -59,4 +61,4 @@ EXPOSE 3000
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=5 \
   CMD curl -fsS http://127.0.0.1:3000/healthz || exit 1
 
-CMD ["bun", "run", "/app/server.js"]
+CMD ["dockyard"]

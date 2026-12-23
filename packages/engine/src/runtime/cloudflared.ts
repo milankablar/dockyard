@@ -86,6 +86,14 @@ export class CloudflaredManager {
     this.connectivityCheckFn = options.connectivityCheckFn;
   }
 
+  private async ensureImage(): Promise<void> {
+    const exists = await this.docker.imageExists(this.image);
+    if (!exists) {
+      this.logger.info("Pulling cloudflared image", { image: this.image });
+      await this.docker.pullImage(this.image);
+    }
+  }
+
   private async ensureTunnelNetwork(): Promise<void> {
     await this.docker.ensureNetwork(this.tunnelNetworkName, {
       internal: false,
@@ -102,6 +110,7 @@ export class CloudflaredManager {
    * and parses `https://<random>.trycloudflare.com` from container logs.
    */
   async startQuickTunnel(): Promise<QuickTunnelStartResult> {
+    await this.ensureImage();
     await this.ensureTunnelNetwork();
     await this.docker.stopAndRemoveContainer(this.containerName, 5).catch(() => {});
 
@@ -163,6 +172,7 @@ export class CloudflaredManager {
       );
     }
 
+    await this.ensureImage();
     await this.ensureTunnelNetwork();
     await this.docker.stopAndRemoveContainer(this.containerName, 5).catch(() => {});
 

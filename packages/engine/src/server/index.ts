@@ -1,14 +1,14 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { AgeVault, openDatabase } from "@dockyard/core";
 import { inferWebhookChannel, WebhookAlertAdapter } from "../adapters/alert.ts";
 import { ResticBackupAdapter } from "../adapters/backup.ts";
 import { UnixSocketCaddyAdapter } from "../adapters/caddy.ts";
 import { RealCloudflareAdapter } from "../adapters/cloudflare.ts";
-import { UnixSocketDockerAdapter } from "../adapters/docker.ts";
+import { type EngineDockerAdapter, UnixSocketDockerAdapter } from "../adapters/docker.ts";
 import { RealGitHubAdapter } from "../adapters/github.ts";
 import { PentestOrchestrator, RemotePentestAdapter } from "../adapters/pentest.ts";
-import { CloudflaredManager } from "../runtime/cloudflared.ts";
+import { CLOUDFLARE_TUNNEL_TOKEN_VAULT_KEY, CloudflaredManager } from "../runtime/cloudflared.ts";
 import { createSystemClock } from "../runtime/defaults.ts";
 import { DeployEngine } from "../runtime/deploy-machine.ts";
 import { GitHubSyncEngine } from "../runtime/github-sync.ts";
@@ -30,6 +30,67 @@ function parseCliFlag(args: string[], flag: string): string | undefined {
     return args[idx + 1];
   }
   return undefined;
+}
+
+export interface SelfContainerResolution {
+  selfContainerId: string | null;
+  dataVolumeName: string;
+}
+
+/**
+ * Dynamically inspects the running `dockyard` container (when running inside Docker)
+ * to discover:
+ * 1. Its own container ID (for attaching to app/preview/pentest networks across Docker bridge isolation)
+ * 2. The exact Docker named volume mounted at `dataDir` (e.g. `dockyard_data` or `<project>_dockyard_data`)
+ *    so `VolumeOptions.Subpath` always targets the real mounted volume even under `docker compose -p custom`.
+ */
+export async function resolveSelfContainerAndDataVolume(
+  docker: EngineDockerAdapter,
+  options: {
+    dataDir: string;
+    env?: Record<string, string | undefined>;
+    inDocker?: boolean;
+  },
+): Promise<SelfContainerResolution> {
+  const env = options.env ?? process.env;
+  const explicitVolume = env.DOCKYARD_DATA_VOLUME?.trim() || null;
+  const dockyardName = env.DOCKYARD_CONTAINER?.trim() || "dockyard";
+  const inDocker =
+    options.inDocker ?? (Boolean(env.DOCKYARD_SELF_CONTAINER) || existsSync("/.dockerenv"));
+
+  let selfContainerId: string | null = null;
+  let inspectedVolumeName: string | null = null;
+
+  if (inDocker) {
+    const candidates = Array.from(
+      new Set(
+        [env.DOCKYARD_SELF_CONTAINER?.trim(), env.HOSTNAME?.trim(), dockyardName].filter(
+          (c): c is string => Boolean(c),
+        ),
+      ),
+    );
+    const normalizedDataDir = resolve(options.dataDir);
+
+    for (const candidate of candidates) {
+      const inspected = await docker.inspectContainer(candidate).catch(() => null);
+      if (!inspected) {
+        continue;
+      }
+      selfContainerId = inspected.id || inspected.name;
+      const dataMount = inspected.mounts.find(
+        (m) => m.type === "volume" && resolve(m.target) === normalizedDataDir,
+      );
+      if (dataMount?.type === "volume" && dataMount.volumeName) {
+        inspectedVolumeName = dataMount.volumeName;
+      }
+      break;
+    }
+  }
+
+  return {
+    selfContainerId,
+    dataVolumeName: explicitVolume ?? inspectedVolumeName ?? "dockyard_data",
+  };
 }
 
 export interface BootDockyardOptions {
@@ -62,6 +123,8 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
   const port = Number.parseInt(env.PORT ?? env.DOCKYARD_PORT ?? "3000", 10);
   const host = env.DOCKYARD_HOST ?? "0.0.0.0";
   const commitSha = env.DOCKYARD_COMMIT ?? env.SOURCE_COMMIT ?? "dev";
+  const dockyardContainerName = env.DOCKYARD_CONTAINER?.trim() || "dockyard";
+  const caddyContainerName = env.DOCKYARD_CADDY_CONTAINER?.trim() || "dockyard-caddy";
 
   const clock = createSystemClock();
   const docker = new UnixSocketDockerAdapter({ socketPath: dockerSocket, diskUsagePath: dataDir });
@@ -72,7 +135,7 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
     const targetImage = parseCliFlag(argv, "--target-image");
     const previousImage = parseCliFlag(argv, "--previous-image");
     const backupPath = parseCliFlag(argv, "--backup-path");
-    const containerName = parseCliFlag(argv, "--container-name") ?? "dockyard";
+    const containerName = parseCliFlag(argv, "--container-name") ?? dockyardContainerName;
     if (!targetImage || !backupPath) {
       throw new Error("--upgrade requires --target-image and --backup-path");
     }
@@ -138,7 +201,12 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
     }
     const minted = await mintSetupToken(dbHandle.db, clock, 15);
     const localUrl = `http://hq.localhost:${httpPort}/setup?token=${minted.token}`;
-    const tempCloudflared = new CloudflaredManager({ docker, vault });
+    const tempCloudflared = new CloudflaredManager({
+      docker,
+      vault,
+      caddyContainerName,
+      caddyOriginUrl: `http://${caddyContainerName}:8080`,
+    });
     const qtStatus = await tempCloudflared.getStatus().catch(() => null);
     const quickTunnelUrl = qtStatus?.quickTunnelUrl
       ? `${qtStatus.quickTunnelUrl}/setup?token=${minted.token}`
@@ -148,6 +216,10 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
     console.log(`[dockyard] Local Setup URL:        ${localUrl}`);
     if (quickTunnelUrl) {
       console.log(`[dockyard] Quick Tunnel Setup URL: ${quickTunnelUrl}`);
+    } else if (env.DOCKYARD_QUICK_TUNNEL !== "false") {
+      console.log(
+        "[dockyard] Quick Tunnel is still starting — run `docker exec dockyard dockyard --setup-token` again in a few seconds or check `docker compose logs dockyard`.",
+      );
     }
     dbHandle.close();
     return {
@@ -163,6 +235,13 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
   const sysCfg = await getSystemConfig(dbHandle.db);
   const setupState = await getSetupState(dbHandle.db);
   const caddy = new UnixSocketCaddyAdapter({ adminSocketPath: caddyAdminSocket });
+  const { selfContainerId, dataVolumeName } = await resolveSelfContainerAndDataVolume(docker, {
+    dataDir,
+    env,
+  });
+  console.log(
+    `[dockyard] Runtime mount config: mode=${env.DOCKYARD_DATA_MOUNT_MODE === "bind" ? "bind" : "volume"}, volume=${dataVolumeName}, selfContainer=${selfContainerId ? selfContainerId.slice(0, 12) : "host"}`,
+  );
 
   const alertAdapter = new WebhookAlertAdapter({
     getChannels: async () => {
@@ -196,6 +275,8 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
   const cloudflared = new CloudflaredManager({
     docker,
     vault,
+    caddyContainerName,
+    caddyOriginUrl: `http://${caddyContainerName}:8080`,
   });
 
   const deployEngine = new DeployEngine({
@@ -209,19 +290,25 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
       domain: sysCfg.domain,
       lanDirect: sysCfg.lanDirect,
       syncSystemConfigFromDb: true,
-      dockyardUpstream: env.DOCKYARD_UPSTREAM ?? `dockyard:${port}`,
+      dockyardUpstream: env.DOCKYARD_UPSTREAM ?? `${dockyardContainerName}:${port}`,
+      caddyContainerName,
+      selfContainerId,
       caddyAdminSocket,
       caddyAccessLogPath,
       dataDir,
       dataMountMode: env.DOCKYARD_DATA_MOUNT_MODE === "bind" ? "bind" : "volume",
+      dataVolumeName,
     },
   });
+
+  const getLiveDomain = async () => (await getSystemConfig(dbHandle.db)).domain;
 
   const githubSync = new GitHubSyncEngine({
     db: dbHandle.db,
     github,
     deployEngine,
     domain: sysCfg.domain,
+    getDomain: getLiveDomain,
     workspacesDir: join(dataDir, "workspaces"),
     clock,
     webhookSecretProvider: () => vault.getSystemSecret("github_webhook_secret"),
@@ -232,6 +319,7 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
     docker,
     github,
     clock,
+    selfContainerId,
   });
 
   const remotePentest = new RemotePentestAdapter({
@@ -266,6 +354,7 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
     alertAdapter,
     clock,
     domain: sysCfg.domain,
+    getDomain: getLiveDomain,
     accessLogPath: caddyAccessLogPath,
   });
 
@@ -275,6 +364,8 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
     alertAdapter,
     clock,
     dataDir,
+    caddyContainerName,
+    selfContainerId,
   });
 
   const selfUpgrader = new SelfUpgrader({
@@ -282,6 +373,7 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
     factoryDbPath,
     backupDir: join(dataDir, "backups", "control-plane"),
     dockerSocketPath: dockerSocket,
+    dockyardContainerName,
     clock,
   });
 
@@ -305,6 +397,8 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
     clock,
     dataDir,
     keysDir,
+    caddyContainerName,
+    selfContainerId,
     commitSha,
     startersDir: startersDir && existsSync(startersDir) ? startersDir : undefined,
     guidesDir: guidesDir && existsSync(guidesDir) ? guidesDir : undefined,
@@ -325,7 +419,7 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
   for (let attempt = 0; attempt < 20; attempt++) {
     if (await caddy.healthCheck()) {
       try {
-        await deployEngine.syncCaddyConfig();
+        await deployEngine.reattachAndReloadCaddy();
         caddySynced = true;
         console.log("[dockyard] Loaded initial Caddy configuration over Unix socket");
       } catch (error) {
@@ -349,7 +443,7 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
     console.log("====================================================================");
     console.log("  Dockyard Setup Wizard Ready (token valid 15m)");
     console.log(`  Local:        ${localSetupUrl}`);
-    console.log("  Refresh link: docker exec dockyard bun run /app/server.js --setup-token");
+    console.log("  Refresh link: docker exec dockyard dockyard --setup-token");
     console.log("====================================================================");
     if (env.DOCKYARD_QUICK_TUNNEL !== "false") {
       cloudflared
@@ -364,6 +458,21 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
           );
         });
     }
+  } else if (sysCfg.mode === "cloudflare") {
+    // Ensure permanent Cloudflare Tunnel container & net-tunnel attachment after host/container restart
+    void (async () => {
+      const status = await cloudflared.getStatus().catch(() => null);
+      const hasToken = Boolean(await vault.getSystemSecret(CLOUDFLARE_TUNNEL_TOKEN_VAULT_KEY));
+      if (hasToken && (!status?.running || status.mode !== "permanent")) {
+        await cloudflared.swapToPermanentTunnel();
+        console.log("[dockyard] Restored permanent Cloudflare Tunnel container");
+      }
+    })().catch((error) => {
+      console.warn(
+        "[dockyard] Failed to verify permanent Cloudflare Tunnel on boot:",
+        error instanceof Error ? error.message : String(error),
+      );
+    });
   }
 
   // Start Caddy Docker event watcher & background timers

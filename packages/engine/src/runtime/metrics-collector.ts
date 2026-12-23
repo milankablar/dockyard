@@ -47,6 +47,7 @@ export interface MetricsCollectorOptions {
   clock?: Clock;
   logger?: Logger;
   domain: string;
+  getDomain?: () => Promise<string>;
   accessLogPath: string;
   burst5xxThreshold?: number;
   healthcheckFetcher?: HealthcheckFetcher;
@@ -126,6 +127,7 @@ export class MetricsCollector {
   private readonly clock: Clock;
   private readonly logger: Logger;
   private readonly domain: string;
+  private readonly getDomainFn?: () => Promise<string>;
   private readonly accessLogPath: string;
   private readonly burst5xxThreshold: number;
   private readonly healthcheckFetcher: HealthcheckFetcher;
@@ -138,6 +140,7 @@ export class MetricsCollector {
     this.clock = options.clock ?? createSystemClock();
     this.logger = options.logger ?? createNoopLogger();
     this.domain = options.domain.trim().toLowerCase();
+    this.getDomainFn = options.getDomain;
     this.accessLogPath = options.accessLogPath;
     this.burst5xxThreshold = options.burst5xxThreshold ?? 5;
     this.healthcheckFetcher = options.healthcheckFetcher ?? ((url, init) => fetch(url, init));
@@ -235,13 +238,17 @@ export class MetricsCollector {
     const completeChunk = slice.subarray(0, lastNewlineIndex + 1).toString("utf8");
     const newOffset = offset + lastNewlineIndex + 1;
 
+    const activeDomain = this.getDomainFn
+      ? (await this.getDomainFn()).trim().toLowerCase()
+      : this.domain;
+
     // Build hostname lookup tables for prod apps and active previews
     const allApps = await this.db.query.apps.findMany();
     const appByHost = new Map<string, { id: string; slug: string }>();
     const appById = new Map(allApps.map((row) => [row.id, row]));
 
     for (const appRow of allApps) {
-      appByHost.set(`${appRow.slug}.${this.domain}`, { id: appRow.id, slug: appRow.slug });
+      appByHost.set(`${appRow.slug}.${activeDomain}`, { id: appRow.id, slug: appRow.slug });
       if (appRow.customDomain) {
         appByHost.set(appRow.customDomain.trim().toLowerCase(), {
           id: appRow.id,
@@ -268,7 +275,7 @@ export class MetricsCollector {
           kind: typeof preview.prNumber === "number" ? "pr" : "draft",
           prNumber: preview.prNumber,
         },
-        this.domain,
+        activeDomain,
       );
       previewByHost.set(previewHost.toLowerCase(), preview.id);
     }

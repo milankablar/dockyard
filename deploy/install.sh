@@ -55,8 +55,8 @@ fi
 
 echo ""
 echo "Dockyard is up and healthy!"
-docker compose exec -T dockyard bun run /app/server.js --setup-token || true
+docker compose exec -T dockyard dockyard --setup-token || true
 echo ""
 echo "Manage Dockyard from: ${DOCKYARD_HOME}"
 echo "  View logs:    cd \"${DOCKYARD_HOME}\" && docker compose logs -f"
-echo "  Refresh link: docker exec dockyard bun run /app/server.js --setup-token"
+echo "  Refresh link: docker exec dockyard dockyard --setup-token"

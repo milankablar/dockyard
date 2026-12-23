@@ -30,9 +30,12 @@ services:
       - caddy
     environment:
       PORT: "3000"
+      DOCKYARD_CONTAINER: "${DOCKYARD_CONTAINER:-dockyard}"
+      DOCKYARD_CADDY_CONTAINER: "${DOCKYARD_CADDY_CONTAINER:-dockyard-caddy}"
       DOCKYARD_HTTP_PORT: "${DOCKYARD_HTTP_PORT:-8080}"
       DOCKYARD_QUICK_TUNNEL: "${DOCKYARD_QUICK_TUNNEL:-true}"
       DOCKYARD_DATA_MOUNT_MODE: "${DOCKYARD_DATA_MOUNT_MODE:-volume}"
+      DOCKYARD_DATA_VOLUME: "${DOCKYARD_DATA_VOLUME:-}"
       DOCKYARD_CADDY_ADMIN_SOCKET: "unix//run/caddy/admin.sock"
       DOCKYARD_CADDY_ACCESS_LOG: "/var/log/caddy/access.log"
       DOCKYARD_UPSTREAM: "dockyard:3000"
@@ -47,10 +50,15 @@ services:
 
 volumes:
   dockyard_data:
+    name: ${DOCKYARD_VOLUME_PREFIX:-dockyard}_data
   dockyard_keys:
+    name: ${DOCKYARD_VOLUME_PREFIX:-dockyard}_keys
   caddy_admin:
+    name: ${DOCKYARD_CADDY_VOLUME_PREFIX:-caddy}_admin
   caddy_logs:
+    name: ${DOCKYARD_CADDY_VOLUME_PREFIX:-caddy}_logs
   caddy_config:
+    name: ${DOCKYARD_CADDY_VOLUME_PREFIX:-caddy}_config
 
 networks:
   dockyard_control:

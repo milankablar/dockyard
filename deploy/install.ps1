@@ -57,11 +57,11 @@ try {
 
   Write-Host ""
   Write-Host "Dockyard is up and healthy!"
-  docker compose exec -T dockyard bun run /app/server.js --setup-token
+  docker compose exec -T dockyard dockyard --setup-token
   Write-Host ""
   Write-Host "Manage Dockyard from: $DockyardHome"
   Write-Host "  View logs:    docker compose logs -f"
-  Write-Host "  Refresh link: docker exec dockyard bun run /app/server.js --setup-token"
+  Write-Host "  Refresh link: docker exec dockyard dockyard --setup-token"
 } finally {
   Pop-Location
 }

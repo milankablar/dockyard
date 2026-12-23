@@ -30,10 +30,16 @@ export interface CloudflareZoneSummary {
   accountName: string;
 }
 
+export interface CloudflareAccountSummary {
+  id: string;
+  name: string;
+}
+
 export interface CloudflareZeroTrustStatus {
   active: boolean;
   teamDomain: string | null;
   activationUrl: string;
+  permissionError?: string;
 }
 
 export interface RealCloudflareAdapterOptions {
@@ -225,6 +231,20 @@ export class RealCloudflareAdapter implements CloudflareAdapter {
         status: result.status ?? "unknown",
       };
     } catch (error) {
+      // Account-owned Cloudflare API tokens do not authorize `/user/tokens/verify`;
+      // fall back to probing `/zones?per_page=1` so Account tokens still work seamlessly.
+      if (error instanceof CloudflareApiError && (error.status === 400 || error.status === 403)) {
+        try {
+          await this.cfRequest<unknown[]>("/zones?per_page=1", { token: overrideToken });
+          return {
+            valid: true,
+            id: null,
+            status: "active",
+          };
+        } catch {
+          // Return original verification failure below
+        }
+      }
       return {
         valid: false,
         id: null,
@@ -232,6 +252,17 @@ export class RealCloudflareAdapter implements CloudflareAdapter {
         message: error instanceof Error ? error.message : String(error),
       };
     }
+  }
+
+  async listAccounts(overrideToken?: string): Promise<CloudflareAccountSummary[]> {
+    const accounts = await this.cfRequest<Array<{ id: string; name?: string }>>(
+      "/accounts?per_page=50",
+      { token: overrideToken },
+    );
+    return accounts.map((a) => ({
+      id: a.id,
+      name: a.name ?? "",
+    }));
   }
 
   async listZones(overrideToken?: string): Promise<CloudflareZoneSummary[]> {
@@ -272,11 +303,19 @@ export class RealCloudflareAdapter implements CloudflareAdapter {
       }
       return { active: false, teamDomain: null, activationUrl };
     } catch (error) {
-      if (
-        error instanceof CloudflareApiError &&
-        (error.status === 404 || error.status === 400 || error.status === 403)
-      ) {
-        return { active: false, teamDomain: null, activationUrl };
+      if (error instanceof CloudflareApiError) {
+        if (error.status === 404 || error.status === 400) {
+          return { active: false, teamDomain: null, activationUrl };
+        }
+        if (error.status === 403) {
+          return {
+            active: false,
+            teamDomain: null,
+            activationUrl,
+            permissionError:
+              "Cloudflare returned 403 for Access Organizations. Ensure Zero Trust Free is activated on this account and that your API token includes Account: Access: Organizations (Read) and Access: Apps and Policies (Edit).",
+          };
+        }
       }
       throw error;
     }
@@ -468,23 +507,38 @@ export class RealCloudflareAdapter implements CloudflareAdapter {
     });
   }
 
-  async listAccessApps(accountId: string): Promise<CloudflareAccessAppSpec[]> {
+  async listAccessApps(
+    accountId: string,
+    policyNameById?: ReadonlyMap<string, string>,
+  ): Promise<CloudflareAccessAppSpec[]> {
     const items = await this.cfRequest<
       Array<{
         id: string;
+        aud?: string;
         name: string;
         domain: string;
         session_duration?: string;
-        policies?: Array<{ id?: string; name?: string }>;
+        policies?: Array<string | { id?: string; name?: string }>;
       }>
     >(`/accounts/${encodeURIComponent(accountId)}/access/apps`);
 
     return items.map((a) => ({
       id: a.id,
+      aud: typeof a.aud === "string" && a.aud.trim().length > 0 ? a.aud.trim() : undefined,
       name: a.name,
       domain: a.domain,
       sessionDuration: a.session_duration ?? "24h",
-      policyNames: (a.policies ?? []).map((p) => p.name ?? "").filter(Boolean),
+      policyNames: (a.policies ?? [])
+        .map((p) => {
+          if (typeof p === "string") {
+            return policyNameById?.get(p) ?? "";
+          }
+          if (p.name) {
+            return p.name;
+          }
+          return p.id ? (policyNameById?.get(p.id) ?? "") : "";
+        })
+        .filter(Boolean),
     }));
   }
 
@@ -503,6 +557,13 @@ export class RealCloudflareAdapter implements CloudflareAdapter {
     // 1. Create / update managed Access policies first
     for (const policy of diff.accessPolicies.create) {
       assertManagedAccessName(policy.name, "create");
+      const include = buildPolicyIncludePayload(policy);
+      if (include.length === 0) {
+        this.logger.debug("Skipping empty Cloudflare Access policy creation", {
+          name: policy.name,
+        });
+        continue;
+      }
       const created = await this.cfRequest<{ id: string }>(
         `/accounts/${encodeURIComponent(accountId)}/access/policies`,
         {
@@ -510,7 +571,7 @@ export class RealCloudflareAdapter implements CloudflareAdapter {
           body: {
             name: policy.name,
             decision: policy.decision,
-            include: buildPolicyIncludePayload(policy),
+            include,
           },
         },
       );
@@ -523,6 +584,13 @@ export class RealCloudflareAdapter implements CloudflareAdapter {
       if (!existing.id) {
         continue;
       }
+      const include = buildPolicyIncludePayload(desired);
+      if (include.length === 0) {
+        this.logger.debug("Skipping empty Cloudflare Access policy update", {
+          name: desired.name,
+        });
+        continue;
+      }
       await this.cfRequest(
         `/accounts/${encodeURIComponent(accountId)}/access/policies/${encodeURIComponent(existing.id)}`,
         {
@@ -530,7 +598,7 @@ export class RealCloudflareAdapter implements CloudflareAdapter {
           body: {
             name: desired.name,
             decision: desired.decision,
-            include: buildPolicyIncludePayload(desired),
+            include,
           },
         },
       );
@@ -538,11 +606,13 @@ export class RealCloudflareAdapter implements CloudflareAdapter {
     }
 
     // 2. Create / update / delete managed Access apps
-    const resolvePoliciesField = (policyNames: string[]): Array<{ id: string }> =>
+    const resolvePoliciesField = (
+      policyNames: string[],
+    ): Array<{ id: string; precedence: number }> =>
       policyNames
         .map((name) => policyIdByName.get(name))
         .filter((id): id is string => Boolean(id))
-        .map((id) => ({ id }));
+        .map((id, idx) => ({ id, precedence: idx + 1 }));
 
     for (const app of diff.accessApps.create) {
       assertManagedAccessName(app.name, "create");
@@ -608,12 +678,18 @@ export class RealCloudflareAdapter implements CloudflareAdapter {
     zoneId: string;
     tunnelId: string;
   }): Promise<CloudflareCurrentState> {
-    const [tunnelIngress, dnsRecords, accessPolicies, accessApps] = await Promise.all([
+    const [tunnelIngress, dnsRecords, accessPolicies] = await Promise.all([
       this.getTunnelIngress(options.accountId, options.tunnelId),
       this.listDnsRecords(options.zoneId),
       this.listAccessPolicies(options.accountId),
-      this.listAccessApps(options.accountId),
     ]);
+    const policyNameById = new Map<string, string>();
+    for (const p of accessPolicies) {
+      if (p.id) {
+        policyNameById.set(p.id, p.name);
+      }
+    }
+    const accessApps = await this.listAccessApps(options.accountId, policyNameById);
 
     return {
       tunnelIngress,

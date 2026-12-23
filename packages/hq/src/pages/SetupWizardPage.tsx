@@ -69,6 +69,7 @@ export function SetupWizardPage({
   const [cfApiToken, setCfApiToken] = useState("");
   const [cfAccessAud, setCfAccessAud] = useState("");
   const [cfConnected, setCfConnected] = useState(Boolean(setupStatus?.steps.cloudflareConfigured));
+  const [cfHandoffUrl, setCfHandoffUrl] = useState<string | null>(null);
   const [ztActivationUrl, setZtActivationUrl] = useState<string | null>(null);
   const [probes, setProbes] = useState<PreflightProbe[]>([]);
   const [preflightPassed, setPreflightPassed] = useState<boolean | null>(null);
@@ -102,7 +103,7 @@ export function SetupWizardPage({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Detect GitHub callback return (?github=connected)
+  // Detect GitHub callback return (?github=connected&step=2) and Quick Tunnel handoff (?step=2)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const tokenParam = params.get("token")?.trim();
@@ -115,6 +116,9 @@ export function SetupWizardPage({
       setMode("cloudflare");
       setStep(2);
       setNotice("GitHub App connected successfully!");
+    } else if (params.get("step") === "2") {
+      setMode("cloudflare");
+      setStep(2);
     }
   }, []);
 
@@ -179,7 +183,12 @@ export function SetupWizardPage({
     setBusy(true);
     setError(null);
     try {
-      const baseUrl = setupStatus?.quickTunnelUrl || window.location.origin;
+      // Prefer current HTTPS origin (Quick Tunnel or hq.<domain>) so GitHub redirects back
+      // to the exact same origin where sessionStorage holds the setup token.
+      const baseUrl =
+        window.location.protocol === "https:"
+          ? window.location.origin
+          : setupStatus?.quickTunnelUrl || window.location.origin;
       const res = await api.createGitHubManifest({
         name: "Dockyard Factory",
         publicBaseUrl: baseUrl,
@@ -202,6 +211,7 @@ export function SetupWizardPage({
     setBusy(true);
     setError(null);
     setZtActivationUrl(null);
+    setCfHandoffUrl(null);
     try {
       const res = await api.connectCloudflare({
         apiToken: cfApiToken.trim(),
@@ -209,8 +219,21 @@ export function SetupWizardPage({
         accessAud: cfAccessAud.trim() || undefined,
       });
       if (res.ok && res.zeroTrustActive) {
+        if (res.domain) {
+          setDomain(res.domain);
+        }
         setCfConnected(true);
-        setNotice("Cloudflare Tunnel & Zero Trust connected!");
+        const hqBase = res.hqUrl ?? (res.domain ? `https://hq.${res.domain}` : null);
+        const isQuickTunnelOrigin = window.location.hostname.endsWith(".trycloudflare.com");
+        if (hqBase && (res.swapScheduled || isQuickTunnelOrigin)) {
+          const nextSetupUrl = `${hqBase}/setup?token=${encodeURIComponent(setupToken)}&step=2`;
+          setCfHandoffUrl(nextSetupUrl);
+          setNotice(
+            `Cloudflare Tunnel & Zero Trust connected! Switching off the temporary Quick Tunnel to ${hqBase}.`,
+          );
+        } else {
+          setNotice("Cloudflare Tunnel & Zero Trust connected!");
+        }
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
@@ -269,6 +292,24 @@ export function SetupWizardPage({
     }
   };
 
+  const permanentDashboardUrl =
+    mode === "cloudflare" && domain.trim() && domain.trim() !== "localhost"
+      ? `https://hq.${domain.trim().toLowerCase()}/`
+      : null;
+
+  const shouldRedirectToPermanentDomain = Boolean(
+    permanentDashboardUrl &&
+      window.location.hostname.toLowerCase() !== `hq.${domain.trim().toLowerCase()}`,
+  );
+
+  const goToDashboard = () => {
+    if (shouldRedirectToPermanentDomain && permanentDashboardUrl) {
+      window.location.assign(permanentDashboardUrl);
+      return;
+    }
+    navigate("/", { replace: true });
+  };
+
   const handleFinishSetup = async (skipFirstApp = false) => {
     const cleanSlug = slugifyAppName(firstAppName);
     if (!skipFirstApp && !cleanSlug) {
@@ -279,6 +320,14 @@ export function SetupWizardPage({
     setError(null);
     try {
       await api.completeSetup();
+
+      // If completing Cloudflare setup from a temporary Quick Tunnel or localhost origin,
+      // hand off cleanly to `https://hq.<domain>` so Cloudflare Access issues the owner JWT.
+      if (shouldRedirectToPermanentDomain && permanentDashboardUrl) {
+        setStoredSetupToken("");
+        window.location.assign(permanentDashboardUrl);
+        return;
+      }
 
       // Save optional offsite backup / alert webhook settings now that HQ API is unlocked
       const settingsPayload: Record<string, unknown> = {
@@ -324,7 +373,7 @@ export function SetupWizardPage({
       } else {
         setStoredSetupToken("");
         await onSetupCompleted();
-        navigate("/", { replace: true });
+        goToDashboard();
       }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to finish setup.");
@@ -566,9 +615,22 @@ export function SetupWizardPage({
                     </div>
                   </div>
                   {githubConnected ? (
-                    <Badge tone="emerald">
-                      <CheckCircle2 className="h-3.5 w-3.5" /> Connected
-                    </Badge>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge tone="emerald">
+                        <CheckCircle2 className="h-3.5 w-3.5" /> Connected
+                      </Badge>
+                      {setupStatus?.githubInstallUrl && (
+                        <a
+                          href={setupStatus.githubInstallUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs font-medium text-sky-300 hover:bg-slate-800"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          <span>Install on Repos</span>
+                        </a>
+                      )}
+                    </div>
                   ) : (
                     <Button
                       variant="primary"
@@ -613,6 +675,12 @@ export function SetupWizardPage({
                   <ExternalLink className="h-3.5 w-3.5" />
                   <span>Open pre-filled Cloudflare API Token creator</span>
                 </a>
+                <p className="text-[11px] text-slate-400">
+                  Required scopes: <span className="text-slate-300">Account</span> (Cloudflare
+                  Tunnel: Edit, Access: Organizations: Read, Access: Apps and Policies: Edit) +{" "}
+                  <span className="text-slate-300">Zone</span> (Zone: Read, DNS: Edit). Account ID,
+                  Zone, Zero Trust Team Domain, and Access AUD are all auto-discovered.
+                </p>
 
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div>
@@ -635,16 +703,39 @@ export function SetupWizardPage({
                       htmlFor="cf-access-aud"
                       className="mb-1 block text-xs font-medium text-slate-300"
                     >
-                      Access Application AUD (optional)
+                      Access Application AUD (auto-discovered)
                     </label>
                     <Input
                       id="cf-access-aud"
-                      placeholder="Optional JWT audience tag"
+                      placeholder="Leave blank to auto-discover"
                       value={cfAccessAud}
                       onChange={(e) => setCfAccessAud(e.target.value)}
                     />
                   </div>
                 </div>
+
+                {cfHandoffUrl && (
+                  <div className="rounded-lg border border-sky-500/40 bg-sky-500/10 p-3 text-xs text-sky-100">
+                    <p className="font-semibold">
+                      Permanent Cloudflare Tunnel is starting on{" "}
+                      <span className="font-mono">https://hq.{domain}</span>
+                    </p>
+                    <p className="mt-1 text-sky-200/80">
+                      This temporary Quick Tunnel is swapping over to your permanent domain.
+                      Continue setup on your live domain (Cloudflare Access will prompt you to sign
+                      in once):
+                    </p>
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      <a
+                        href={cfHandoffUrl}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-sky-400/50 bg-sky-500/20 px-3 py-1.5 font-semibold text-white hover:bg-sky-500/30"
+                      >
+                        <span>Continue Setup on hq.{domain}</span>
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </a>
+                    </div>
+                  </div>
+                )}
 
                 {ztActivationUrl && (
                   <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
@@ -979,9 +1070,11 @@ export function SetupWizardPage({
                     <Button
                       variant="primary"
                       data-testid="setup-open-dashboard"
-                      onClick={() => navigate("/", { replace: true })}
+                      onClick={goToDashboard}
                     >
-                      <span>Open Dashboard</span>
+                      <span>
+                        {shouldRedirectToPermanentDomain ? `Open hq.${domain}` : "Open Dashboard"}
+                      </span>
                       <ArrowRight className="h-4 w-4" />
                     </Button>
                   </div>
