@@ -33,8 +33,14 @@ import {
 import { slugifyAppName } from "../lib/format.ts";
 import { useRouter } from "../lib/router.tsx";
 
-const CLOUDFLARE_TOKEN_TEMPLATE_URL =
-  "https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone_dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22cloudflare_tunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22access%22%2C%22type%22%3A%22edit%22%7D%5D&name=Dockyard+Control+Plane";
+const CLOUDFLARE_TOKEN_PERMISSIONS = JSON.stringify([
+  { key: "zone", type: "read" },
+  { key: "dns", type: "edit" },
+  { key: "argotunnel", type: "edit" },
+  { key: "access", type: "edit" },
+  { key: "access_acct", type: "read" },
+]);
+const CLOUDFLARE_TOKEN_TEMPLATE_URL = `https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=${encodeURIComponent(CLOUDFLARE_TOKEN_PERMISSIONS)}&accountId=*&zoneId=all&name=Dockyard+Control+Plane`;
 
 type WizardStep = 1 | 2 | 3 | 4;
 
@@ -48,7 +54,11 @@ export function SetupWizardPage({
   const { navigate } = useRouter();
   const [setupToken, setSetupToken] = useState<string>(() => captureSetupTokenFromUrl());
   const [step, setStep] = useState<WizardStep>(() =>
-    setupStatus?.steps.recoveryKeyConfirmed ? 3 : 1,
+    setupStatus?.steps.recoveryKeyConfirmed
+      ? 3
+      : setupStatus?.steps.modeSelected && setupStatus?.mode === "cloudflare"
+        ? 2
+        : 1,
   );
 
   // Step 1: Local or Live
@@ -154,7 +164,7 @@ export function SetupWizardPage({
 
   const handleSaveStep1 = async () => {
     if (!setupToken.trim()) {
-      setError("Paste your 15-minute Dockyard setup token from the server logs first.");
+      setError("Paste your 60-minute Dockyard setup token from the server logs first.");
       return;
     }
     setStoredSetupToken(setupToken);
@@ -190,7 +200,6 @@ export function SetupWizardPage({
           ? window.location.origin
           : setupStatus?.quickTunnelUrl || window.location.origin;
       const res = await api.createGitHubManifest({
-        name: "Dockyard Factory",
         publicBaseUrl: baseUrl,
       });
       setGhManifestPayload({
@@ -236,7 +245,7 @@ export function SetupWizardPage({
         }
       }
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
+      if (err instanceof ApiError && err.status === 409 && err.data?.zeroTrustActive === false) {
         const activation =
           typeof err.data?.activationUrl === "string"
             ? err.data.activationUrl
@@ -244,6 +253,7 @@ export function SetupWizardPage({
         setZtActivationUrl(activation);
         setError(err.message);
       } else {
+        setZtActivationUrl(null);
         setError(err instanceof ApiError ? err.message : "Cloudflare connection failed.");
       }
     } finally {
@@ -676,10 +686,16 @@ export function SetupWizardPage({
                   <span>Open pre-filled Cloudflare API Token creator</span>
                 </a>
                 <p className="text-[11px] text-slate-400">
-                  Required scopes: <span className="text-slate-300">Account</span> (Cloudflare
-                  Tunnel: Edit, Access: Organizations: Read, Access: Apps and Policies: Edit) +{" "}
-                  <span className="text-slate-300">Zone</span> (Zone: Read, DNS: Edit). Account ID,
-                  Zone, Zero Trust Team Domain, and Access AUD are all auto-discovered.
+                  Required scopes:{" "}
+                  <span className="text-slate-300">Cloudflare One / Zero Trust</span> (Cloudflare
+                  Tunnel: Edit, Access: Apps and Policies: Edit, Access: Organizations, Identity
+                  Providers, and Groups: Read) +{" "}
+                  <span className="text-slate-300">DNS &amp; Zones</span> (Zone: Read, DNS: Edit).
+                  Ensure Account/Zone resources are selected (
+                  <span className="text-slate-300">All accounts</span> /{" "}
+                  <span className="text-slate-300">All zones</span> or your target account +
+                  domain). Account ID, Zone, Zero Trust Team Domain, and Access AUD are all
+                  auto-discovered.
                 </p>
 
                 <div className="grid gap-3 sm:grid-cols-2">

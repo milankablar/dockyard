@@ -288,7 +288,7 @@ export class RealCloudflareAdapter implements CloudflareAdapter {
     accountId: string,
     overrideToken?: string,
   ): Promise<CloudflareZeroTrustStatus> {
-    const activationUrl = `https://one.dash.cloudflare.com/${encodeURIComponent(accountId)}/onboarding`;
+    const activationUrl = `https://one.dash.cloudflare.com/${encodeURIComponent(accountId)}/`;
     try {
       const org = await this.cfRequest<{ auth_domain?: string }>(
         `/accounts/${encodeURIComponent(accountId)}/access/organizations`,
@@ -313,7 +313,7 @@ export class RealCloudflareAdapter implements CloudflareAdapter {
             teamDomain: null,
             activationUrl,
             permissionError:
-              "Cloudflare returned 403 for Access Organizations. Ensure Zero Trust Free is activated on this account and that your API token includes Account: Access: Organizations (Read) and Access: Apps and Policies (Edit).",
+              "Cloudflare returned 403 for Access Organizations. Your API token is missing required permissions — ensure Account → Access: Organizations, Identity Providers, and Groups: Read and Access: Apps and Policies: Edit are granted for your account.",
           };
         }
       }

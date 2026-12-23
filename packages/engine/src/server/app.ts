@@ -75,6 +75,7 @@ import {
   SETTINGS_CF_ACCESS_AUD_BY_HOST,
   SETTINGS_CLI_DEVICE_CODES,
   SETTINGS_CLI_TOKENS,
+  SETTINGS_GITHUB_MANIFEST_STATE,
   SETTINGS_SETUP_STATE,
   SETTINGS_SETUP_TOKEN,
   SETTINGS_SYSTEM_CONFIG,
@@ -348,8 +349,40 @@ const SetupModeSchema = z.object({
   defaultWorkflowMode: WorkflowModeSchema.optional(),
 });
 
+const MAX_GITHUB_APP_NAME_LENGTH = 34;
+
+/**
+ * Generates a globally unique, GitHub-valid default GitHub App name (`<= 34` chars,
+ * lowercase alphanumeric + hyphens only). Derives a readable prefix from the configured
+ * public domain when not `localhost` (e.g. `dockyard-milankablar-a1b2`), falling back to
+ * `dockyard-<6-hex>` for `localhost`.
+ */
+export function generateDefaultGitHubAppName(domain?: string | null): string {
+  const cleanDomain = (domain ?? "").trim().toLowerCase();
+  if (!cleanDomain || cleanDomain === "localhost" || cleanDomain.endsWith(".localhost")) {
+    return `dockyard-${randomBytes(3).toString("hex")}`;
+  }
+
+  const parts = cleanDomain.split(".").filter(Boolean);
+  const rawBase = parts.length > 1 ? parts.slice(0, -1).join("-") : (parts[0] ?? "");
+  const suffix = randomBytes(2).toString("hex"); // 4 hex chars
+  const maxSlugLength = MAX_GITHUB_APP_NAME_LENGTH - "dockyard-".length - 1 - suffix.length;
+  const slug = rawBase
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, maxSlugLength)
+    .replace(/-+$/g, "");
+
+  if (!slug) {
+    return `dockyard-${randomBytes(3).toString("hex")}`;
+  }
+
+  return `dockyard-${slug}-${suffix}`;
+}
+
 const SetupGithubManifestSchema = z.object({
-  name: z.string().trim().min(1).max(60).optional(),
+  name: z.string().trim().max(60).optional(),
   publicBaseUrl: z.string().url(),
 });
 
@@ -999,8 +1032,10 @@ export function createDockyardServer(deps: DockyardServerDeps) {
         sysCfg.mode === "cloudflare" && sysCfg.domain && sysCfg.domain !== "localhost"
           ? `https://hq.${sysCfg.domain}`
           : base;
+      const appName =
+        body.name && body.name.length > 0 ? body.name : generateDefaultGitHubAppName(sysCfg.domain);
       const manifest = deps.github.buildAppManifest({
-        name: body.name ?? "Dockyard Factory",
+        name: appName,
         url: permanentBase,
         callbackUrl: `${base}/api/setup/github/callback`,
         webhookUrl: `${permanentBase}/hooks/github`,
@@ -1009,7 +1044,7 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       const expiresAt = new Date(clock.now().getTime() + 15 * 60 * 1000).toISOString();
       await setSettingJson(
         deps.db,
-        "setup.github_manifest_state",
+        SETTINGS_GITHUB_MANIFEST_STATE,
         { stateHash: sha256Hex(state), expiresAt },
         clock.nowIso(),
       );
@@ -1036,7 +1071,7 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       const providedState = c.req.query("state")?.trim();
       const storedState = await getSettingJson<{ stateHash?: string; expiresAt?: string }>(
         deps.db,
-        "setup.github_manifest_state",
+        SETTINGS_GITHUB_MANIFEST_STATE,
       );
       const expMs = storedState?.expiresAt ? Date.parse(storedState.expiresAt) : Number.NaN;
       const isStateValid =
@@ -1051,7 +1086,7 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       }
 
       // Consume one-time state nonce immediately to prevent replay
-      await setSettingJson(deps.db, "setup.github_manifest_state", null, clock.nowIso());
+      await setSettingJson(deps.db, SETTINGS_GITHUB_MANIFEST_STATE, null, clock.nowIso());
 
       const converted = await deps.github.exchangeManifestCode(code);
       await deps.vault.setSystemSecret("github_app_id", String(converted.id));
@@ -1156,15 +1191,23 @@ export function createDockyardServer(deps: DockyardServerDeps) {
 
       const ztStatus = await deps.cloudflare.checkZeroTrustStatus(accountId, body.apiToken);
       if (!ztStatus.active) {
+        if (ztStatus.permissionError) {
+          return c.json(
+            {
+              ok: false,
+              error: ztStatus.permissionError,
+              permissionError: true,
+            },
+            403,
+          );
+        }
         return c.json(
           {
             ok: false,
             zeroTrustActive: false,
             activationUrl: ztStatus.activationUrl,
             zones,
-            message:
-              ztStatus.permissionError ??
-              "Cloudflare Zero Trust Free is not active on this account yet.",
+            message: "Cloudflare Zero Trust Free is not active on this account yet.",
           },
           409,
         );

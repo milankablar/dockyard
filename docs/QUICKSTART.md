@@ -26,7 +26,7 @@ Paste [`deploy/cloud-init.yaml`](../deploy/cloud-init.yaml) into your VPS provid
 
 ## 2. Complete the Single-Flow Setup Wizard
 
-When Dockyard boots for the first time, it automatically generates an isolated X25519 `age` master key in the `dockyard_keys` volume and prints two one-time setup links (valid 15 minutes):
+When Dockyard boots for the first time, it automatically generates an isolated X25519 `age` master key in the `dockyard_keys` volume and prints two one-time setup links (valid 60 minutes):
 
 - **Local Machine:** `http://hq.localhost:8080/setup?token=...`
 - **Headless VPS (Quick Tunnel):** `https://<random>.trycloudflare.com/setup?token=...`

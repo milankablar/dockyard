@@ -17,9 +17,11 @@ import { MetricsCollector } from "../runtime/metrics-collector.ts";
 import { SelfUpgrader } from "../runtime/self-upgrade.ts";
 import { createDockyardServer } from "./app.ts";
 import {
+  DEFAULT_SETUP_TOKEN_TTL_MINUTES,
   getSetupState,
   getSystemConfig,
   mintSetupToken,
+  resetSetupState,
   SETTINGS_SYSTEM_CONFIG,
   setSettingJson,
 } from "./auth.ts";
@@ -102,7 +104,8 @@ export interface BootDockyardOptions {
  * Production control-plane entrypoint supporting:
  * - `--upgrade` (ephemeral self-upgrade sidecar mode)
  * - `--unlock` (break-glass owner recovery & fresh setup token minting)
- * - `--setup-token` (mint/print a fresh 15-minute Setup Wizard URL while pre-setup)
+ * - `--setup-token` (mint/print a fresh 60-minute Setup Wizard URL while pre-setup)
+ * - `--reset-setup [--force]` (reset Setup Wizard state/config/secrets & mint a fresh 60-minute setup token)
  * - Normal control-plane boot (`Bun.serve`, SQLite WAL init, `AgeVault` auto-keygen
  *   in isolated `DOCKYARD_KEYS_DIR`, initial Caddy Unix-socket config push,
  *   Quick Tunnel if needed, Caddy event watcher, and background maintenance timers)
@@ -181,15 +184,17 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
         clock.nowIso(),
       );
     }
-    const minted = await mintSetupToken(dbHandle.db, clock, 15);
+    const minted = await mintSetupToken(dbHandle.db, clock, DEFAULT_SETUP_TOKEN_TTL_MINUTES);
     const localUrl = `http://hq.localhost:${httpPort}/setup?token=${minted.token}`;
-    console.log(`[dockyard] Break-glass unlock token (valid 15m): ${minted.token}`);
+    console.log(
+      `[dockyard] Break-glass unlock token (valid ${DEFAULT_SETUP_TOKEN_TTL_MINUTES}m): ${minted.token}`,
+    );
     console.log(`[dockyard] Local unlock URL: ${localUrl}`);
     dbHandle.close();
     return { mode: "unlock" as const, token: minted.token, expiresAt: minted.expiresAt, localUrl };
   }
 
-  // Mode 3: `--setup-token` prints/mints a fresh 15-minute Setup Wizard URL while pre-setup
+  // Mode 3: `--setup-token` prints/mints a fresh 60-minute Setup Wizard URL while pre-setup
   if (argv.includes("--setup-token")) {
     const setupState = await getSetupState(dbHandle.db);
     if (setupState.setupComplete) {
@@ -199,7 +204,7 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
       dbHandle.close();
       return { mode: "setup-token" as const, alreadyComplete: true };
     }
-    const minted = await mintSetupToken(dbHandle.db, clock, 15);
+    const minted = await mintSetupToken(dbHandle.db, clock, DEFAULT_SETUP_TOKEN_TTL_MINUTES);
     const localUrl = `http://hq.localhost:${httpPort}/setup?token=${minted.token}`;
     const tempCloudflared = new CloudflaredManager({
       docker,
@@ -212,7 +217,9 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
       ? `${qtStatus.quickTunnelUrl}/setup?token=${minted.token}`
       : null;
 
-    console.log(`[dockyard] Setup Wizard token (valid 15m, expires ${minted.expiresAt})`);
+    console.log(
+      `[dockyard] Setup Wizard token (valid ${DEFAULT_SETUP_TOKEN_TTL_MINUTES}m, expires ${minted.expiresAt})`,
+    );
     console.log(`[dockyard] Local Setup URL:        ${localUrl}`);
     if (quickTunnelUrl) {
       console.log(`[dockyard] Quick Tunnel Setup URL: ${quickTunnelUrl}`);
@@ -227,6 +234,58 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
       alreadyComplete: false,
       token: minted.token,
       expiresAt: minted.expiresAt,
+      localUrl,
+      quickTunnelUrl,
+    };
+  }
+
+  // Mode 4: `--reset-setup [--force]` resets onboarding state, config & setup secrets
+  if (argv.includes("--reset-setup")) {
+    const force = argv.includes("--force");
+    const resetResult = await resetSetupState({
+      db: dbHandle.db,
+      vault,
+      clock,
+      force,
+      ttlMinutes: DEFAULT_SETUP_TOKEN_TTL_MINUTES,
+    });
+    if (!resetResult.ok) {
+      console.error(`[dockyard] ${resetResult.error}`);
+      dbHandle.close();
+      throw new Error(resetResult.error);
+    }
+
+    const localUrl = `http://hq.localhost:${httpPort}/setup?token=${resetResult.token}`;
+    const tempCloudflared = new CloudflaredManager({
+      docker,
+      vault,
+      caddyContainerName,
+      caddyOriginUrl: `http://${caddyContainerName}:8080`,
+    });
+    const qtStatus = await tempCloudflared.getStatus().catch(() => null);
+    const quickTunnelUrl = qtStatus?.quickTunnelUrl
+      ? `${qtStatus.quickTunnelUrl}/setup?token=${resetResult.token}`
+      : null;
+
+    console.log(
+      `[dockyard] Setup state reset cleanly (removed ${resetResult.deletedSecrets.length} setup secret(s)).`,
+    );
+    console.log(
+      `[dockyard] Fresh Setup Wizard token (valid ${DEFAULT_SETUP_TOKEN_TTL_MINUTES}m, expires ${resetResult.expiresAt})`,
+    );
+    console.log(`[dockyard] Local Setup URL:        ${localUrl}`);
+    if (quickTunnelUrl) {
+      console.log(`[dockyard] Quick Tunnel Setup URL: ${quickTunnelUrl}`);
+    }
+    console.log(
+      "[dockyard] If dockyard-cloudflared was already swapped to a permanent tunnel, run `docker compose restart dockyard` to bring back the Quick Tunnel.",
+    );
+    dbHandle.close();
+    return {
+      mode: "reset-setup" as const,
+      deletedSecrets: resetResult.deletedSecrets,
+      token: resetResult.token,
+      expiresAt: resetResult.expiresAt,
       localUrl,
       quickTunnelUrl,
     };
@@ -438,10 +497,10 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
 
   // Mint setup token & optionally boot Minute 0 Quick Tunnel if setup is not complete
   if (!setupState.setupComplete) {
-    const minted = await mintSetupToken(dbHandle.db, clock, 15);
+    const minted = await mintSetupToken(dbHandle.db, clock, DEFAULT_SETUP_TOKEN_TTL_MINUTES);
     const localSetupUrl = `http://hq.localhost:${httpPort}/setup?token=${minted.token}`;
     console.log("====================================================================");
-    console.log("  Dockyard Setup Wizard Ready (token valid 15m)");
+    console.log(`  Dockyard Setup Wizard Ready (token valid ${DEFAULT_SETUP_TOKEN_TTL_MINUTES}m)`);
     console.log(`  Local:        ${localSetupUrl}`);
     console.log("  Refresh link: docker exec dockyard dockyard --setup-token");
     console.log("====================================================================");

@@ -116,12 +116,18 @@ describe("AgeVault & pure age encryption", () => {
       SESSION_SECRET: "session_xyz",
     });
 
-    // Deletion works cleanly
+    // Deletion works cleanly for both app and system secrets
     expect(await vault.deleteAppSecret("my-app", "SESSION_SECRET")).toBe(true);
     expect(await vault.deleteAppSecret("my-app", "DOES_NOT_EXIST")).toBe(false);
     expect((await vault.listAppSecretKeys("my-app")).map((m) => m.key)).toEqual([
       "DATABASE_URL",
       "OPENAI_API_KEY",
     ]);
+
+    expect(await vault.deleteSystemSecret("GITHUB_WEBHOOK_SECRET")).toBe(true);
+    expect(await vault.deleteSystemSecret("GITHUB_WEBHOOK_SECRET")).toBe(false);
+    expect(await vault.deleteSystemSecret("NON_EXISTENT_SYSTEM_KEY")).toBe(false);
+    expect(await vault.getSystemSecret("GITHUB_WEBHOOK_SECRET")).toBeUndefined();
+    expect(await vault.listSystemSecretKeys()).toEqual([]);
   });
 });
