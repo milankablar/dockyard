@@ -23,10 +23,23 @@ import type { RealCloudflareAdapter } from "../adapters/cloudflare.ts";
 export const SETTINGS_SYSTEM_CONFIG = "system.config";
 export const SETTINGS_SETUP_STATE = "setup.state";
 export const SETTINGS_SETUP_TOKEN = "setup.token";
+export const SETTINGS_GITHUB_MANIFEST_STATE = "setup.github_manifest_state";
 export const SETTINGS_CF_ACCESS_AUD = "system.cloudflare_access_aud";
 export const SETTINGS_CF_ACCESS_AUD_BY_HOST = "system.cloudflare_access_aud_by_host";
 export const SETTINGS_CLI_TOKENS = "auth.cli_tokens";
 export const SETTINGS_CLI_DEVICE_CODES = "auth.cli_device_codes";
+
+export const DEFAULT_SETUP_TOKEN_TTL_MINUTES = 60;
+
+export const SETUP_SYSTEM_SECRET_KEYS = [
+  "github_app_id",
+  "github_app_slug",
+  "github_app_pem",
+  "github_webhook_secret",
+  "github_client_secret",
+  "cloudflare_api_token",
+  "cloudflare_tunnel_token",
+] as const;
 
 export const VAULT_REMOTE_PENTEST_TOKEN = "remote_pentest_token";
 export const VAULT_FEEDBACK_API_TOKEN = "feedback_api_token";
@@ -160,7 +173,7 @@ export async function getSetupState(db: DockyardDb): Promise<SetupState> {
 }
 
 /**
- * Generates a 256-bit setup token valid for 15 minutes.
+ * Generates a 256-bit setup token valid for 60 minutes by default.
  * Stores only SHA-256 hashes in SQLite (retaining up to 4 active unexpired tokens so
  * running `dockyard --setup-token` during boot does not invalidate the boot Quick Tunnel link);
  * returns the plaintext once for boot logs / CLI.
@@ -168,7 +181,7 @@ export async function getSetupState(db: DockyardDb): Promise<SetupState> {
 export async function mintSetupToken(
   db: DockyardDb,
   clock: Clock,
-  ttlMinutes = 15,
+  ttlMinutes = DEFAULT_SETUP_TOKEN_TTL_MINUTES,
 ): Promise<{ token: string; expiresAt: string }> {
   const token = `dks_${randomBytes(32).toString("hex")}`;
   const nowMs = clock.now().getTime();
@@ -210,6 +223,87 @@ export async function clearSetupTokens(db: DockyardDb, nowIso: string): Promise<
     { tokenHash: "", expiresAt: "1970-01-01T00:00:00.000Z", tokens: [] },
     nowIso,
   );
+}
+
+export interface ResetSetupStateOptions {
+  db: DockyardDb;
+  vault: AgeVault;
+  clock: Clock;
+  force?: boolean;
+  ttlMinutes?: number;
+}
+
+export type ResetSetupStateResult =
+  | {
+      ok: false;
+      reason: "apps_exist";
+      appCount: number;
+      error: string;
+    }
+  | {
+      ok: true;
+      appCount: number;
+      deletedSecrets: string[];
+      token: string;
+      expiresAt: string;
+    };
+
+/**
+ * Resets Dockyard's Setup Wizard state, system configuration, Cloudflare Access AUD mappings,
+ * GitHub manifest nonce, and setup-stage secrets in AgeVault, then mints a fresh setup token.
+ * Refuses if any apps exist in SQLite unless `force: true` is passed.
+ */
+export async function resetSetupState(
+  options: ResetSetupStateOptions,
+): Promise<ResetSetupStateResult> {
+  const existingApps = await options.db.query.apps.findMany({
+    columns: { id: true },
+  });
+
+  if (existingApps.length > 0 && !options.force) {
+    return {
+      ok: false,
+      reason: "apps_exist",
+      appCount: existingApps.length,
+      error: `Refusing to reset setup: ${existingApps.length} app(s) exist in Dockyard. Pass --force to reset setup state anyway.`,
+    };
+  }
+
+  const nowIso = options.clock.nowIso();
+  await setSettingJson(options.db, SETTINGS_SETUP_STATE, defaultSetupState(), nowIso);
+  await setSettingJson(options.db, SETTINGS_SYSTEM_CONFIG, defaultSystemConfig(), nowIso);
+
+  for (const key of [
+    SETTINGS_CF_ACCESS_AUD,
+    SETTINGS_CF_ACCESS_AUD_BY_HOST,
+    SETTINGS_GITHUB_MANIFEST_STATE,
+  ]) {
+    await options.db.delete(settings).where(eq(settings.key, key));
+  }
+
+  await clearSetupTokens(options.db, nowIso);
+
+  const deletedSecrets: string[] = [];
+  for (const secretKey of SETUP_SYSTEM_SECRET_KEYS) {
+    const deleted = await options.vault.deleteSystemSecret(secretKey);
+    if (deleted) {
+      deletedSecrets.push(secretKey);
+    }
+  }
+
+  const minted = await mintSetupToken(
+    options.db,
+    options.clock,
+    options.ttlMinutes ?? DEFAULT_SETUP_TOKEN_TTL_MINUTES,
+  );
+
+  return {
+    ok: true,
+    appCount: existingApps.length,
+    deletedSecrets,
+    token: minted.token,
+    expiresAt: minted.expiresAt,
+  };
 }
 
 export async function verifySetupToken(

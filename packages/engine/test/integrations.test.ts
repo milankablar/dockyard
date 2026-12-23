@@ -491,7 +491,7 @@ describe("RealCloudflareAdapter & CloudflaredManager", () => {
     // Inactive Zero Trust returns 1-click activation URL
     const zt = await cf.checkZeroTrustStatus("acc1");
     expect(zt.active).toBe(false);
-    expect(zt.activationUrl).toBe("https://one.dash.cloudflare.com/acc1/onboarding");
+    expect(zt.activationUrl).toBe("https://one.dash.cloudflare.com/acc1/");
 
     // Diff & apply strictly preserves unmanaged `ship-assets` R2 and unmanaged Access resources
     const current = await cf.getCurrentState({

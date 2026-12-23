@@ -18,15 +18,25 @@ import {
   createDockyardServer,
   DeployEngine,
   type DockyardApiType,
+  defaultSetupState,
+  defaultSystemConfig,
+  generateDefaultGitHubAppName,
+  getSettingJson,
+  getSetupState,
+  getSystemConfig,
   mintSetupToken,
   RealCloudflareAdapter,
   RealGitHubAdapter,
+  resetSetupState,
   resolveSelfContainerAndDataVolume,
   SETTINGS_CF_ACCESS_AUD,
   SETTINGS_CF_ACCESS_AUD_BY_HOST,
+  SETTINGS_GITHUB_MANIFEST_STATE,
+  SETTINGS_SETUP_STATE,
   SETTINGS_SYSTEM_CONFIG,
   setSettingJson,
   VAULT_FEEDBACK_API_TOKEN,
+  verifySetupToken,
 } from "../src/index.ts";
 import { FakeCaddyAdapter, FakeClock, FakeDockerAdapter } from "./fakes.ts";
 
@@ -1025,5 +1035,416 @@ describe("Typed Hono RPC Server API", () => {
     });
     expect(hostFallback.selfContainerId).toBeNull();
     expect(hostFallback.dataVolumeName).toBe("dockyard_data");
+  });
+
+  it("generates globally unique, GitHub-valid (<= 34 chars) default GitHub App manifest names and preserves explicit names", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "dockyard-gh-manifest-name-"));
+    try {
+      const dataDir = join(tempRoot, "data");
+      const keysDir = join(tempRoot, "keys");
+      const dbHandle = openDatabase(join(dataDir, "factory.db"));
+      const vault = new AgeVault({
+        vaultPath: join(dataDir, "secrets.enc"),
+        masterKeyPath: join(keysDir, "master.key"),
+      });
+      await vault.ensureInitialized();
+
+      const docker = new FakeDockerAdapter();
+      const caddy = new FakeCaddyAdapter();
+      const clock = new FakeClock("2026-12-23T12:00:00.000Z");
+      const github = new RealGitHubAdapter({ clock });
+      const deployEngine = new DeployEngine({
+        db: dbHandle.db,
+        vault,
+        docker,
+        caddy,
+        clock,
+        config: { mode: "local", domain: "localhost", dataDir, dataMountMode: "bind" },
+      });
+      const { app } = createDockyardServer({
+        db: dbHandle.db,
+        vault,
+        docker,
+        caddy,
+        deployEngine,
+        github,
+        clock,
+        dataDir,
+        keysDir,
+      });
+
+      const { token } = await mintSetupToken(dbHandle.db, clock);
+
+      // 1. Localhost mode: generates `dockyard-<6-hex>` names, unique across calls
+      const localNames = new Set<string>();
+      for (let i = 0; i < 5; i++) {
+        const res = await app.request("/api/setup/github/manifest", {
+          method: "POST",
+          headers: {
+            "X-Dockyard-Setup-Token": token,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            ...(i === 0 ? { name: "" } : {}),
+            publicBaseUrl: "http://hq.localhost:8080",
+          }),
+        });
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { manifest: { name: string } };
+        expect(body.manifest.name).not.toBe("Dockyard Factory");
+        expect(body.manifest.name.length).toBeLessThanOrEqual(34);
+        expect(body.manifest.name).toMatch(/^dockyard-[0-9a-f]{6}$/);
+        localNames.add(body.manifest.name);
+      }
+      expect(localNames.size).toBe(5);
+
+      // 2. Public domain mode: derives from sysCfg.domain + 4 random hex chars
+      await app.request("/api/setup/mode", {
+        method: "POST",
+        headers: {
+          "X-Dockyard-Setup-Token": token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          mode: "cloudflare",
+          domain: "milankablar.com",
+          ownerEmail: "owner@milankablar.com",
+        }),
+      });
+
+      const domainNames = new Set<string>();
+      for (let i = 0; i < 5; i++) {
+        const res = await app.request("/api/setup/github/manifest", {
+          method: "POST",
+          headers: {
+            "X-Dockyard-Setup-Token": token,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            publicBaseUrl: "https://quick-test.trycloudflare.com",
+          }),
+        });
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { manifest: { name: string } };
+        expect(body.manifest.name).not.toBe("Dockyard Factory");
+        expect(body.manifest.name.length).toBeLessThanOrEqual(34);
+        expect(body.manifest.name).toMatch(/^dockyard-milankablar-[0-9a-f]{4}$/);
+        domainNames.add(body.manifest.name);
+      }
+      expect(domainNames.size).toBe(5);
+
+      // 3. Long domain stays strictly <= 34 chars and alphanumeric + hyphens only
+      const longDomainName = generateDefaultGitHubAppName(
+        "super-extremely-long-custom-domain-name.example.dev",
+      );
+      expect(longDomainName.length).toBeLessThanOrEqual(34);
+      expect(longDomainName).toMatch(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+      expect(longDomainName).not.toBe("Dockyard Factory");
+
+      // 4. Explicit `body.name` is respected
+      const explicitRes = await app.request("/api/setup/github/manifest", {
+        method: "POST",
+        headers: {
+          "X-Dockyard-Setup-Token": token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "My Custom Dockyard App",
+          publicBaseUrl: "https://quick-test.trycloudflare.com",
+        }),
+      });
+      expect(explicitRes.status).toBe(200);
+      const explicitBody = (await explicitRes.json()) as { manifest: { name: string } };
+      expect(explicitBody.manifest.name).toBe("My Custom Dockyard App");
+
+      dbHandle.close();
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("distinguishes Cloudflare 403 missing token scope from 404 Zero Trust inactive (409)", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "dockyard-cf-zt-status-"));
+    try {
+      const dataDir = join(tempRoot, "data");
+      const keysDir = join(tempRoot, "keys");
+      const dbHandle = openDatabase(join(dataDir, "factory.db"));
+      const vault = new AgeVault({
+        vaultPath: join(dataDir, "secrets.enc"),
+        masterKeyPath: join(keysDir, "master.key"),
+      });
+      await vault.ensureInitialized();
+
+      const docker = new FakeDockerAdapter();
+      const caddy = new FakeCaddyAdapter();
+      const clock = new FakeClock("2026-12-23T12:00:00.000Z");
+      let accessOrgStatus: 403 | 404 = 403;
+
+      const cloudflare = new RealCloudflareAdapter({
+        clock,
+        fetchFn: (async (url: string | URL) => {
+          const u = String(url);
+          if (u.endsWith("/user/tokens/verify")) {
+            return Response.json({ success: true, result: { id: "tok1", status: "active" } });
+          }
+          if (u.includes("/zones?per_page=50")) {
+            return Response.json({
+              success: true,
+              result: [
+                {
+                  id: "zone_1",
+                  name: "example.dev",
+                  status: "active",
+                  account: { id: "acc_zt_1", name: "Personal" },
+                },
+              ],
+            });
+          }
+          if (u.endsWith("/accounts/acc_zt_1/access/organizations")) {
+            return Response.json(
+              {
+                success: false,
+                result: null,
+                errors: [
+                  {
+                    code: accessOrgStatus === 403 ? 10000 : 11021,
+                    message:
+                      accessOrgStatus === 403
+                        ? "Authentication error"
+                        : "access.api.error.organization_not_found",
+                  },
+                ],
+              },
+              { status: accessOrgStatus },
+            );
+          }
+          return Response.json({ success: true, result: {} });
+        }) as typeof fetch,
+      });
+
+      const deployEngine = new DeployEngine({
+        db: dbHandle.db,
+        vault,
+        docker,
+        caddy,
+        clock,
+        config: { mode: "local", domain: "localhost", dataDir, dataMountMode: "bind" },
+      });
+
+      const { app } = createDockyardServer({
+        db: dbHandle.db,
+        vault,
+        docker,
+        caddy,
+        deployEngine,
+        cloudflare,
+        clock,
+        dataDir,
+        keysDir,
+      });
+
+      const { token } = await mintSetupToken(dbHandle.db, clock);
+
+      // Case A: Cloudflare returns 403 -> HTTP 403 with permissionError: true, NO activationUrl / zeroTrustActive
+      accessOrgStatus = 403;
+      const res403 = await app.request("/api/setup/cloudflare", {
+        method: "POST",
+        headers: {
+          "X-Dockyard-Setup-Token": token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          apiToken: "cf_missing_scope_token",
+          domain: "example.dev",
+        }),
+      });
+      expect(res403.status).toBe(403);
+      const body403 = (await res403.json()) as Record<string, unknown>;
+      expect(body403.ok).toBe(false);
+      expect(body403.permissionError).toBe(true);
+      expect(typeof body403.error).toBe("string");
+      expect(String(body403.error)).toContain(
+        "Access: Organizations, Identity Providers, and Groups: Read",
+      );
+      expect(body403.zeroTrustActive).toBeUndefined();
+      expect(body403.activationUrl).toBeUndefined();
+
+      // Case B: Cloudflare returns 404 -> HTTP 409 with zeroTrustActive: false and activationUrl
+      accessOrgStatus = 404;
+      const res409 = await app.request("/api/setup/cloudflare", {
+        method: "POST",
+        headers: {
+          "X-Dockyard-Setup-Token": token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          apiToken: "cf_valid_token",
+          domain: "example.dev",
+        }),
+      });
+      expect(res409.status).toBe(409);
+      const body409 = (await res409.json()) as Record<string, unknown>;
+      expect(body409.ok).toBe(false);
+      expect(body409.zeroTrustActive).toBe(false);
+      expect(body409.activationUrl).toBe("https://one.dash.cloudflare.com/acc_zt_1/");
+      expect(body409.message).toBe("Cloudflare Zero Trust Free is not active on this account yet.");
+      expect(Array.isArray(body409.zones)).toBe(true);
+
+      dbHandle.close();
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("mints 60-minute default setup tokens and resetSetupState refuses when apps exist unless forced", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "dockyard-reset-setup-"));
+    try {
+      const dataDir = join(tempRoot, "data");
+      const keysDir = join(tempRoot, "keys");
+      const dbHandle = openDatabase(join(dataDir, "factory.db"));
+      const vault = new AgeVault({
+        vaultPath: join(dataDir, "secrets.enc"),
+        masterKeyPath: join(keysDir, "master.key"),
+      });
+      await vault.ensureInitialized();
+
+      const clock = new FakeClock("2026-12-23T12:00:00.000Z");
+
+      // Verify default setup token TTL is 60 minutes
+      const initialMint = await mintSetupToken(dbHandle.db, clock);
+      expect(initialMint.expiresAt).toBe("2026-12-23T13:00:00.000Z");
+      clock.advanceMs(59 * 60 * 1000);
+      expect(await verifySetupToken(dbHandle.db, clock, initialMint.token)).toBe(true);
+      clock.advanceMs(2 * 60 * 1000);
+      expect(await verifySetupToken(dbHandle.db, clock, initialMint.token)).toBe(false);
+
+      // Seed partially/fully configured onboarding state & secrets
+      const nowIso = clock.nowIso();
+      await setSettingJson(
+        dbHandle.db,
+        SETTINGS_SETUP_STATE,
+        {
+          setupComplete: true,
+          modeSelected: true,
+          recoveryKeyConfirmed: true,
+          githubConfigured: true,
+          cloudflareConfigured: true,
+          preflightPassed: true,
+          completedAt: nowIso,
+        },
+        nowIso,
+      );
+      await setSettingJson(
+        dbHandle.db,
+        SETTINGS_SYSTEM_CONFIG,
+        {
+          mode: "cloudflare",
+          domain: "myfactory.dev",
+          ownerEmail: "owner@myfactory.dev",
+          defaultWorkflowMode: "pro",
+          cloudflareAccountId: "acc_1",
+          cloudflareZoneId: "zone_1",
+          cloudflareTunnelId: "tun_1",
+          cloudflareTeamDomain: "myteam.cloudflareaccess.com",
+        },
+        nowIso,
+      );
+      await setSettingJson(dbHandle.db, SETTINGS_CF_ACCESS_AUD, "aud_hq_1", nowIso);
+      await setSettingJson(
+        dbHandle.db,
+        SETTINGS_CF_ACCESS_AUD_BY_HOST,
+        { "hq.myfactory.dev": "aud_hq_1" },
+        nowIso,
+      );
+      await setSettingJson(
+        dbHandle.db,
+        SETTINGS_GITHUB_MANIFEST_STATE,
+        { stateHash: "abc", expiresAt: nowIso },
+        nowIso,
+      );
+      await vault.setSystemSecret("github_app_id", "12345");
+      await vault.setSystemSecret("github_app_slug", "dockyard-myfactory-a1b2");
+      await vault.setSystemSecret("github_app_pem", "pem-data");
+      await vault.setSystemSecret("github_webhook_secret", "whsec_1");
+      await vault.setSystemSecret("github_client_secret", "ghcs_1");
+      await vault.setSystemSecret("cloudflare_api_token", "cf_tok_1");
+      await vault.setSystemSecret("cloudflare_tunnel_token", "cf_tun_1");
+      await vault.setSystemSecret(VAULT_FEEDBACK_API_TOKEN, "keep-non-setup-secret");
+
+      // 1. With no apps, resetSetupState succeeds and wipes setup state, config, AUDs, and setup secrets
+      const emptyReset = await resetSetupState({ db: dbHandle.db, vault, clock });
+      expect(emptyReset.ok).toBe(true);
+      if (!emptyReset.ok) {
+        throw new Error("Expected resetSetupState to succeed when apps table is empty");
+      }
+      expect(emptyReset.deletedSecrets.sort()).toEqual([
+        "cloudflare_api_token",
+        "cloudflare_tunnel_token",
+        "github_app_id",
+        "github_app_pem",
+        "github_app_slug",
+        "github_client_secret",
+        "github_webhook_secret",
+      ]);
+      expect(await getSetupState(dbHandle.db)).toEqual(defaultSetupState());
+      expect(await getSystemConfig(dbHandle.db)).toEqual(defaultSystemConfig());
+      expect(await getSettingJson(dbHandle.db, SETTINGS_CF_ACCESS_AUD)).toBeNull();
+      expect(await getSettingJson(dbHandle.db, SETTINGS_CF_ACCESS_AUD_BY_HOST)).toBeNull();
+      expect(await getSettingJson(dbHandle.db, SETTINGS_GITHUB_MANIFEST_STATE)).toBeNull();
+      expect(await vault.getSystemSecret("github_app_id")).toBeUndefined();
+      expect(await vault.getSystemSecret("cloudflare_api_token")).toBeUndefined();
+      expect(await vault.getSystemSecret("cloudflare_tunnel_token")).toBeUndefined();
+      expect(await vault.getSystemSecret(VAULT_FEEDBACK_API_TOKEN)).toBe("keep-non-setup-secret");
+      expect(await verifySetupToken(dbHandle.db, clock, emptyReset.token)).toBe(true);
+
+      // 2. Insert an app and re-seed setup state -> resetSetupState without force MUST refuse
+      await dbHandle.db.insert(apps).values({
+        id: "app_existing_1",
+        slug: "existing-app",
+        repoOwner: "local",
+        repoName: "existing-app",
+        defaultBranch: "main",
+        visibility: "private",
+        workflowMode: "maker",
+        status: "live",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      await setSettingJson(
+        dbHandle.db,
+        SETTINGS_SETUP_STATE,
+        { ...defaultSetupState(), setupComplete: true },
+        nowIso,
+      );
+      await vault.setSystemSecret("cloudflare_api_token", "cf_tok_2");
+
+      const blockedReset = await resetSetupState({ db: dbHandle.db, vault, clock });
+      expect(blockedReset.ok).toBe(false);
+      if (blockedReset.ok) {
+        throw new Error("Expected resetSetupState to refuse when apps exist without force");
+      }
+      expect(blockedReset.reason).toBe("apps_exist");
+      expect(blockedReset.appCount).toBe(1);
+      expect(blockedReset.error).toContain("--force");
+      // Existing state and secrets were NOT modified
+      expect((await getSetupState(dbHandle.db)).setupComplete).toBe(true);
+      expect(await vault.getSystemSecret("cloudflare_api_token")).toBe("cf_tok_2");
+
+      // 3. With `force: true`, resetSetupState succeeds even when apps exist
+      const forcedReset = await resetSetupState({ db: dbHandle.db, vault, clock, force: true });
+      expect(forcedReset.ok).toBe(true);
+      if (!forcedReset.ok) {
+        throw new Error("Expected forced resetSetupState to succeed");
+      }
+      expect(await getSetupState(dbHandle.db)).toEqual(defaultSetupState());
+      expect(await vault.getSystemSecret("cloudflare_api_token")).toBeUndefined();
+      expect(await verifySetupToken(dbHandle.db, clock, forcedReset.token)).toBe(true);
+      // Prior setup token was invalidated
+      expect(await verifySetupToken(dbHandle.db, clock, emptyReset.token)).toBe(false);
+
+      dbHandle.close();
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 });
