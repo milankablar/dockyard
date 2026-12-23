@@ -1,0 +1,34 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+build/
+.turbo/
+*.tsbuildinfo
+
+# Test & coverage
+coverage/
+
+# Environment & secrets (never commit!)
+.env
+.env.*
+!.env.example
+*.enc
+master.key
+*.key
+*.pem
+
+# SQLite & local runtime data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.dockyard/
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db
