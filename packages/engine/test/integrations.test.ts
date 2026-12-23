@@ -585,10 +585,11 @@ describe("RealCloudflareAdapter & CloudflaredManager", () => {
         pollIntervalMs: 10,
       });
 
-      // 1. Minute 0 Quick Tunnel
+      // 1. Minute 0 Quick Tunnel (auto-pulls cloudflared image when absent locally)
       const qt = await manager.startQuickTunnel();
       expect(qt.quickTunnelUrl).toBe("https://quiet-harbor-42.trycloudflare.com");
       expect(docker.networks.has("net-tunnel")).toBe(true);
+      expect(docker.pulledImages).toContain("cloudflare/cloudflared:2026.10.4");
 
       // 2. Permanent Tunnel Auto-Swap reading AgeVault -> TUNNEL_TOKEN in env, NEVER cmd!
       await vault.setSystemSecret(CLOUDFLARE_TUNNEL_TOKEN_VAULT_KEY, "perm_tunnel_secret_token");

@@ -1,0 +1,24 @@
+FROM oven/bun:1-slim AS builder
+WORKDIR /src
+
+COPY package.json ./
+RUN bun install
+
+COPY . .
+RUN bun run build
+
+FROM caddy:2-alpine
+ARG SOURCE_COMMIT=dev
+ENV DOCKYARD_COMMIT=${SOURCE_COMMIT}
+
+RUN adduser -D -u 10001 appuser \
+  && mkdir -p /srv /config/caddy /data/caddy \
+  && chown -R appuser:appuser /srv /config/caddy /data/caddy
+
+COPY Caddyfile /etc/caddy/Caddyfile
+COPY --from=builder --chown=appuser:appuser /src/dist /srv
+
+USER appuser
+EXPOSE 8080
+
+CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]

@@ -121,6 +121,8 @@ export interface SetupStatusResponse {
   domain: string;
   ownerEmail: string;
   quickTunnelUrl: string | null;
+  githubAppSlug?: string | null;
+  githubInstallUrl?: string | null;
   steps: SetupStepsState;
   tokenExpiresAt: string | null;
 }
@@ -451,9 +453,13 @@ export const api = {
     return requestJson<{
       ok: boolean;
       zeroTrustActive: boolean;
+      domain?: string;
+      hqUrl?: string;
       teamDomain?: string;
+      accessAudConfigured?: boolean;
       tunnelId?: string;
       permanentTunnelSwapped?: boolean;
+      swapScheduled?: boolean;
       activationUrl?: string;
       message?: string;
     }>("/api/setup/cloudflare", { method: "POST", body: JSON.stringify(body) });

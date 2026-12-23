@@ -16,9 +16,9 @@ Dockyard gives a solo builder or small maker team a self-hosted platform where A
                                        |
                                        v
 +-----------------------------------------------------------------------------+
-| Zone 2: Dockyard Control Plane (2-container compose.yaml)                   |
+| Zone 2: Dockyard Control Plane (2-container deploy/compose.yaml)            |
 |   +-----------------------+  unix://   +--------------------------------+   |
-|   | dockyard-caddy        |<---------->| dockyard (~150 MB Bun runtime) |   |
+|   | dockyard-caddy        |<---------->| dockyard (oven/bun:1-slim)     |   |
 |   | (caddy:2-alpine)      | admin.sock |  - HQ Web UI & REST API        |   |
 |   | - Reverse proxy       |            |  - Forward-auth JWT gate       |   |
 |   | - Header anti-spoof   |            |  - Build/Deploy/Preview Engine |   |
@@ -40,11 +40,14 @@ Dockyard gives a solo builder or small maker team a self-hosted platform where A
 
 ## Single-Flow Onboarding
 
-Run Dockyard on Linux, macOS, or Windows (WSL2 / Docker Desktop) with a single command, then complete the guided Setup Wizard in your browser:
+Run Dockyard on Linux, macOS, Windows (Docker Desktop WSL2), or an Ubuntu 24.04 VPS with a single command, then complete the guided Setup Wizard in your browser:
 
-- **Linux / macOS:** `./install.sh` (or `docker compose up -d`)
-- **Windows:** `.\install.ps1` (or `docker compose up -d`)
-- Open **Dockyard HQ** (`http://hq.localhost:8080` locally, or via the temporary Quick Tunnel URL) to connect GitHub, choose **Local** or **Cloudflare** mode, and pick **Maker** or **Pro** workflow defaults.
+- **Linux / macOS:** `./deploy/install.sh` (or `docker compose -f deploy/compose.yaml up -d`)
+- **Windows:** `.\deploy\install.ps1` (or `docker compose -f deploy/compose.yaml up -d`)
+- **Cloud VPS:** [`deploy/cloud-init.yaml`](deploy/cloud-init.yaml)
+- Open **Dockyard HQ** (`http://hq.localhost:8080/setup?token=...` locally, or via the temporary Quick Tunnel URL) to save your vault recovery key, choose **Local** or **Cloudflare** mode, connect GitHub, and start shipping.
+
+See [docs/QUICKSTART.md](docs/QUICKSTART.md) for the full walkthrough.
 
 ---
 
@@ -52,7 +55,7 @@ Run Dockyard on Linux, macOS, or Windows (WSL2 / Docker Desktop) with a single c
 
 | Capability               | Maker Mode (Default)                                                          | Pro Mode                                                  |
 | ------------------------ | ----------------------------------------------------------------------------- | --------------------------------------------------------- |
-| Primary workflow         | Build on draft branch → preview → **Ship it** button in HQ                    | Standard GitHub PR review, CI checks, and merge to `main` |
+| Primary workflow         | Build on `draft` branch -> preview -> **Publish** button / `dockyard publish` | Standard GitHub PR review, CI checks, and merge to `main` |
 | Protected `main`         | Enforced (3-layer gate: GitHub protection, webhook verification, deploy gate) | Enforced                                                  |
 | Preview URLs             | `draft--<slug>.<domain>` (owner-only, auto-sleeps after 30 min idle)          | `pr-<N>--<slug>.<domain>` per pull request                |
 | Exposure widening        | Requires explicit human approval in HQ before deploying                       | Requires explicit human approval in HQ before deploying   |
@@ -60,36 +63,33 @@ Run Dockyard on Linux, macOS, or Windows (WSL2 / Docker Desktop) with a single c
 
 ---
 
-## Workspace Packages
+## Workspace Structure
 
-| Package            | Description                                                                                                                                                                                                          |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@dockyard/core`   | Pure schemas (`app.yaml`, config), Drizzle SQLite schema & migrations, `age` secret vault, Cloudflare Access RS256 JWT verifier, Caddy & Cloudflare config generators, deploy/pentest gates, and adapter interfaces. |
-| `@dockyard/engine` | Docker, Caddy, GitHub, Cloudflare, Backup, Janitor, and Pentest runtime adapters and orchestrators _(Phase 2)_.                                                                                                      |
-| `@dockyard/hq`     | Dockyard HQ web dashboard, Setup Wizard, Address Book, internal auth/wake endpoints, and webhook handlers _(Phase 3–4)_.                                                                                             |
-| `@dockyard/cli`    | `dockyard` / `dockyard.exe` CLI for local workflows, config export/import, and upgrades _(Phase 5)_.                                                                                                                 |
+| Path              | Description                                                                                                                                                                                                     |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/core`   | `@dockyard/core` — Pure schemas (`app.yaml`, config), Drizzle SQLite schema & migrations, `age` secret vault, Cloudflare Access RS256 JWT verifier, Caddy & Cloudflare config generators, deploy/pentest gates. |
+| `packages/engine` | `@dockyard/engine` — Docker, Caddy, GitHub, Cloudflare, Backup, Janitor, Pentest runtime adapters, and typed Hono RPC control plane server.                                                                     |
+| `packages/hq`     | `@dockyard/hq` — Dockyard HQ React 19 + Tailwind v4 web dashboard, Setup Wizard, Address Book, Feedback Inbox, Security Center, and Doctor UI.                                                                  |
+| `packages/cli`    | `@dockyard/cli` — Cross-platform standalone `dockyard` / `dockyard.exe` CLI (`init`, `new`, `clone`, `dev`, `save`, `publish`, `status`, `logs`, `rollback`, `doctor`, `config`, `upgrade`, `unlock`).          |
+| `starters/`       | Production starters: `starters/web` (`caddy:2-alpine` non-root static SPA) and `starters/app` (`oven/bun:1-slim` non-root Bun + Hono + React 19 + Tailwind v4 + optional SQLite WAL & WebSockets).              |
+| `guides/`         | One-page craft guides (`guides/game.md`, `guides/app.md`, `guides/custom.md`) copied into new apps as `docs/CRAFT.md`.                                                                                          |
+| `deploy/`         | Lean multi-stage `Dockerfile`, 2-service `compose.yaml`, `install.sh`, `install.ps1`, and `cloud-init.yaml`.                                                                                                    |
 
 ---
-
-## Prerequisites
-
-- [Bun](https://bun.sh/) `>= 1.2`
-- Docker Engine / Docker Desktop (for runtime deployment & integration tests)
-- Git + [Gitleaks](https://github.com/gitleaks/gitleaks) (for secret scanning)
 
 ## Development Commands
 
 ```bash
 bun install          # Install workspace dependencies
 bun run verify       # Run Biome lint + TypeScript typecheck + Bun unit tests
-bun run lint         # Run Biome check
-bun run lint:fix     # Auto-fix Biome formatting/lint issues
-bun run typecheck    # Run strict TypeScript checking across all workspaces
-bun run test         # Run test suite
+bun run build:hq     # Build Dockyard HQ SPA bundle
+bun run build:cli    # Compile standalone native CLI binary (packages/cli/dist/dockyard)
+bun run test:e2e     # Run live Docker + Caddy + Pentest + HQ Playwright E2E suite
 ```
 
 ## Documentation
 
+- [Quickstart & Onboarding Guide](docs/QUICKSTART.md)
 - [Architecture Guide](docs/ARCHITECTURE.md)
 - [`app.yaml` Contract Specification](docs/APP_YAML.md)
 - [Security Model](docs/SECURITY.md)

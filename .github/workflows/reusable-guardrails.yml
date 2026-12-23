@@ -1,0 +1,83 @@
+name: Reusable Dockyard Guardrails
+
+on:
+  workflow_call:
+    inputs:
+      bun-version:
+        description: Bun version to install
+        required: false
+        type: string
+        default: latest
+
+permissions:
+  contents: read
+
+jobs:
+  guardrails:
+    name: app.yaml, Lint, Typecheck & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ inputs.bun-version }}
+
+      - name: Validate app.yaml contract
+        run: |
+          bun -e '
+            import { existsSync, readFileSync } from "node:fs";
+            if (!existsSync("app.yaml")) {
+              console.error("Missing required root app.yaml");
+              process.exit(1);
+            }
+            const text = readFileSync("app.yaml", "utf8");
+            if (!/^schema:\s*1\b/m.test(text)) {
+              console.error("app.yaml must declare schema: 1");
+              process.exit(1);
+            }
+            if (!existsSync("Dockerfile")) {
+              console.error("Missing required root Dockerfile");
+              process.exit(1);
+            }
+            console.log("app.yaml and Dockerfile contract verified.");
+          '
+
+      - name: Install dependencies (if package.json exists)
+        if: hashFiles('package.json') != ''
+        run: bun install
+
+      - name: Run Biome lint (if configured)
+        if: hashFiles('package.json') != ''
+        run: |
+          bun -e '
+            const pkg = await Bun.file("package.json").json();
+            if (pkg.scripts?.lint) {
+              const p = Bun.spawnSync(["bun", "run", "lint"], { stdio: ["inherit", "inherit", "inherit"] });
+              process.exit(p.exitCode);
+            }
+          '
+
+      - name: Run TypeScript typecheck (if configured)
+        if: hashFiles('package.json') != ''
+        run: |
+          bun -e '
+            const pkg = await Bun.file("package.json").json();
+            if (pkg.scripts?.typecheck) {
+              const p = Bun.spawnSync(["bun", "run", "typecheck"], { stdio: ["inherit", "inherit", "inherit"] });
+              process.exit(p.exitCode);
+            }
+          '
+
+      - name: Run unit tests (if configured)
+        if: hashFiles('package.json') != ''
+        run: |
+          bun -e '
+            const pkg = await Bun.file("package.json").json();
+            if (pkg.scripts?.test) {
+              const p = Bun.spawnSync(["bun", "run", "test"], { stdio: ["inherit", "inherit", "inherit"] });
+              process.exit(p.exitCode);
+            }
+          '

@@ -1,0 +1,81 @@
+#cloud-config
+package_update: true
+package_upgrade: true
+
+packages:
+  - ca-certificates
+  - curl
+  - gnupg
+
+write_files:
+  - path: /opt/dockyard/compose.yaml
+    permissions: "0644"
+    content: |
+      services:
+        caddy:
+          image: caddy:2-alpine
+          container_name: dockyard-caddy
+          restart: unless-stopped
+          entrypoint:
+            - /bin/sh
+            - -ec
+            - |
+              mkdir -p /run/caddy /var/log/caddy
+              rm -f /run/caddy/admin.sock
+              cat <<'EOF' > /tmp/bootstrap.json
+              {"admin":{"listen":"unix//run/caddy/admin.sock"},"apps":{"http":{"servers":{"bootstrap":{"listen":[":8080"],"automatic_https":{"disable":true},"routes":[{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"dockyard:3000"}]}]}]}}}}}
+              EOF
+              exec caddy run --config /tmp/bootstrap.json
+          ports:
+            - "127.0.0.1:8080:8080"
+          volumes:
+            - caddy_admin:/run/caddy
+            - caddy_logs:/var/log/caddy
+            - caddy_config:/config
+          networks:
+            - dockyard_control
+
+        dockyard:
+          image: ghcr.io/milankablar/dockyard:latest
+          container_name: dockyard
+          restart: unless-stopped
+          depends_on:
+            - caddy
+          environment:
+            PORT: "3000"
+            DOCKYARD_HTTP_PORT: "8080"
+            DOCKYARD_QUICK_TUNNEL: "true"
+            DOCKYARD_DATA_MOUNT_MODE: "volume"
+            DOCKYARD_CADDY_ADMIN_SOCKET: "unix//run/caddy/admin.sock"
+            DOCKYARD_CADDY_ACCESS_LOG: "/var/log/caddy/access.log"
+            DOCKYARD_UPSTREAM: "dockyard:3000"
+          volumes:
+            - /var/run/docker.sock:/var/run/docker.sock
+            - dockyard_data:/data
+            - dockyard_keys:/keys
+            - caddy_admin:/run/caddy
+            - caddy_logs:/var/log/caddy:ro
+          networks:
+            - dockyard_control
+
+      volumes:
+        dockyard_data:
+        dockyard_keys:
+        caddy_admin:
+        caddy_logs:
+        caddy_config:
+
+      networks:
+        dockyard_control:
+          driver: bridge
+
+runcmd:
+  - install -m 0755 -d /etc/apt/keyrings
+  - curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  - chmod a+r /etc/apt/keyrings/docker.asc
+  - bash -c 'echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list'
+  - apt-get update
+  - apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  - systemctl enable --now docker
+  - cd /opt/dockyard && docker compose pull && docker compose up -d
+  - echo "Dockyard started. Run 'docker logs dockyard' or 'docker exec dockyard bun run /app/server.js --setup-token' for your Setup Wizard URL."

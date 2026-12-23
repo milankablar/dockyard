@@ -152,5 +152,28 @@ describe("generateCaddyConfig", () => {
     const routes = config.apps.http.servers.dockyard_http?.routes ?? [];
     expect(routes[0]?.match).toEqual([{ host: ["hq.localhost"] }]);
     expect(routes[1]?.match).toEqual([{ host: ["demo.localhost"] }]);
+    expect(routes.length).toBe(2);
+  });
+
+  it("adds catch-all pre-setup fallback route when setupComplete is false", () => {
+    const config = generateCaddyConfig({
+      mode: "local",
+      domain: "localhost",
+      setupComplete: false,
+      apps: [],
+      previews: [],
+    });
+
+    const routes = config.apps.http.servers.dockyard_http?.routes ?? [];
+    expect(routes.length).toBe(2); // hq.localhost + pre-setup catch-all (e.g. *.trycloudflare.com)
+    expect(routes[0]?.match).toEqual([{ host: ["hq.localhost"] }]);
+    expect(routes[1]?.match).toBeUndefined();
+    expect(routes[1]?.handle[0]).toEqual({
+      handler: "headers",
+      request: {
+        delete: [DOCKYARD_USER_EMAIL_HEADER, DOCKYARD_USER_ROLE_HEADER],
+      },
+    });
+    expect(JSON.stringify(routes[1])).toContain("dockyard:3000");
   });
 });

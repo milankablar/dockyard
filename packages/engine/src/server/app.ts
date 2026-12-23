@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import {
   type AgeVault,
@@ -14,6 +14,7 @@ import {
   auditEvents,
   backups,
   buildCloudflareDesiredState,
+  CLOUDFLARE_MANAGED_PREFIX,
   type Clock,
   createPortableConfigSnapshot,
   DOCKYARD_USER_EMAIL_HEADER,
@@ -64,12 +65,14 @@ import type { MetricsCollector } from "../runtime/metrics-collector.ts";
 import type { SelfUpgrader } from "../runtime/self-upgrade.ts";
 import {
   authenticateApiRequest,
+  clearSetupTokens,
   evaluateForwardAuthRequest,
   getSettingJson,
   getSetupState,
   getSystemConfig,
   issueCliToken,
   SETTINGS_CF_ACCESS_AUD,
+  SETTINGS_CF_ACCESS_AUD_BY_HOST,
   SETTINGS_CLI_DEVICE_CODES,
   SETTINGS_CLI_TOKENS,
   SETTINGS_SETUP_STATE,
@@ -78,6 +81,8 @@ import {
   type StoredCliDeviceCode,
   type StoredCliToken,
   setSettingJson,
+  sha256Hex,
+  timingSafeEqualStrings,
   VAULT_FEEDBACK_API_TOKEN,
   VAULT_REMOTE_PENTEST_TOKEN,
 } from "./auth.ts";
@@ -103,8 +108,12 @@ export interface DockyardServerDeps {
   logger?: Logger;
   dataDir: string;
   keysDir: string;
+  caddyContainerName?: string;
+  selfContainerId?: string | null;
   workspacesDir?: string;
   hqDistDir?: string;
+  startersDir?: string;
+  guidesDir?: string;
   version?: string;
   commitSha?: string;
   jwksOverride?: JwksDocument;
@@ -203,9 +212,80 @@ function createStarterWorkspace(
   opts: {
     templateId?: "web" | "app";
     archetype?: "game" | "tool" | "website" | "custom";
+    visibility?: "private" | "gated";
+    startersDir?: string;
+    guidesDir?: string;
   } = {},
 ): void {
   mkdirSync(workspaceDir, { recursive: true });
+  const templateId = opts.templateId ?? (dbType === "sqlite" ? "app" : "web");
+  const archetype = opts.archetype ?? "custom";
+  const effectiveDb = templateId === "web" ? "none" : dbType;
+  const defaultPort = templateId === "web" ? 8080 : 3000;
+
+  const startersRoot = opts.startersDir ?? process.env.DOCKYARD_STARTERS_DIR;
+  const guidesRoot = opts.guidesDir ?? process.env.DOCKYARD_GUIDES_DIR;
+  const templateDir = startersRoot ? join(startersRoot, templateId) : null;
+
+  if (templateDir && existsSync(templateDir)) {
+    cpSync(templateDir, workspaceDir, {
+      recursive: true,
+      force: true,
+      filter: (src) => !src.includes("node_modules") && !src.includes(`${sep}dist`),
+    });
+
+    // Stamp package.json name if present
+    const pkgPath = join(workspaceDir, "package.json");
+    if (existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as Record<string, unknown>;
+        pkg.name = slug;
+        writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
+      } catch {
+        // Leave starter package.json untouched if non-standard
+      }
+    }
+
+    // Stamp app.yaml with requested slug, db, visibility, and template metadata
+    const appYamlPath = join(workspaceDir, "app.yaml");
+    const existingYaml = existsSync(appYamlPath)
+      ? parseAppYaml(readFileSync(appYamlPath, "utf8"))
+      : null;
+    const stampedYaml = serializeAppYaml({
+      schema: 1,
+      name: slug,
+      runtime: {
+        port: existingYaml?.runtime.port ?? defaultPort,
+        healthcheck: existingYaml?.runtime.healthcheck ?? "/healthz",
+        db: effectiveDb,
+        memory: existingYaml?.runtime.memory ?? (templateId === "web" ? "128m" : "512m"),
+      },
+      env: existingYaml?.env ?? { required: [], optional: [] },
+      access: {
+        default: opts.visibility ?? "private",
+        public_paths: [],
+        protected_paths: [],
+      },
+      template: {
+        id: templateId,
+        archetype,
+      },
+    });
+    writeFileSync(appYamlPath, stampedYaml, "utf8");
+
+    // Copy matching craft guide into docs/CRAFT.md when guidesDir is available
+    if (guidesRoot && existsSync(guidesRoot)) {
+      const guideFilename =
+        archetype === "game" ? "game.md" : archetype === "custom" ? "custom.md" : "app.md";
+      const guideSource = join(guidesRoot, guideFilename);
+      if (existsSync(guideSource)) {
+        mkdirSync(join(workspaceDir, "docs"), { recursive: true });
+        writeFileSync(join(workspaceDir, "docs", "CRAFT.md"), readFileSync(guideSource, "utf8"));
+      }
+    }
+    return;
+  }
+
   const appYaml = serializeAppYaml({
     schema: 1,
     name: slug,
@@ -216,10 +296,10 @@ function createStarterWorkspace(
       memory: "256m",
     },
     env: { required: [], optional: [] },
-    access: { default: "private", public_paths: [], protected_paths: [] },
+    access: { default: opts.visibility ?? "private", public_paths: [], protected_paths: [] },
     template: {
-      id: opts.templateId ?? (dbType === "sqlite" ? "app" : "web"),
-      archetype: opts.archetype ?? "custom",
+      id: templateId,
+      archetype,
     },
   });
   writeFileSync(join(workspaceDir, "app.yaml"), appYaml, "utf8");
@@ -473,7 +553,8 @@ export function createDockyardServer(deps: DockyardServerDeps) {
   const logger = deps.logger ?? createNoopLogger();
   const startedAtMs = clock.now().getTime();
   const version = deps.version ?? "0.1.0";
-  const commitSha = deps.commitSha ?? process.env.SOURCE_COMMIT ?? "dev";
+  const commitSha =
+    deps.commitSha ?? process.env.DOCKYARD_COMMIT ?? process.env.SOURCE_COMMIT ?? "dev";
   const workspacesDir = deps.workspacesDir ?? join(deps.dataDir, "workspaces");
   const uploadsDir = join(deps.dataDir, "uploads");
   const wakeFetcher = deps.wakeFetcher ?? fetch;
@@ -534,7 +615,9 @@ export function createDockyardServer(deps: DockyardServerDeps) {
     };
   }
 
-  async function syncCloudflareIfEnabled(): Promise<void> {
+  async function syncCloudflareIfEnabled(
+    opts: { preserveExplicitAud?: string } = {},
+  ): Promise<{ hqAud: string | null; audByHost: Record<string, string> } | null> {
     const sysCfg = await getSystemConfig(deps.db);
     if (
       sysCfg.mode !== "cloudflare" ||
@@ -543,7 +626,7 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       !sysCfg.cloudflareZoneId ||
       !sysCfg.cloudflareTunnelId
     ) {
-      return;
+      return null;
     }
 
     const allApps = await deps.db.query.apps.findMany();
@@ -610,6 +693,36 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       tunnelId: sysCfg.cloudflareTunnelId,
       plan,
     });
+
+    // Auto-discover Cloudflare Access Application AUD tags for HQ and every managed app/preview
+    const liveApps = await deps.cloudflare
+      .listAccessApps(sysCfg.cloudflareAccountId)
+      .catch(() => []);
+    const audByHost: Record<string, string> = {};
+    let hqAud: string | null = null;
+    const expectedHqHost = `hq.${sysCfg.domain.trim().toLowerCase()}`;
+
+    for (const accessApp of liveApps) {
+      if (!accessApp.name.startsWith(CLOUDFLARE_MANAGED_PREFIX) || !accessApp.aud) {
+        continue;
+      }
+      const normDomain = accessApp.domain.trim().toLowerCase();
+      audByHost[normDomain] = accessApp.aud;
+      if (accessApp.name === `${CLOUDFLARE_MANAGED_PREFIX}hq` || normDomain === expectedHqHost) {
+        hqAud = accessApp.aud;
+      }
+    }
+
+    const nowIso = clock.nowIso();
+    if (Object.keys(audByHost).length > 0) {
+      await setSettingJson(deps.db, SETTINGS_CF_ACCESS_AUD_BY_HOST, audByHost, nowIso);
+    }
+    const resolvedHqAud = opts.preserveExplicitAud?.trim() || hqAud;
+    if (resolvedHqAud) {
+      await setSettingJson(deps.db, SETTINGS_CF_ACCESS_AUD, resolvedHqAud, nowIso);
+    }
+
+    return { hqAud: resolvedHqAud, audByHost };
   }
 
   async function requireAuth(reqHeaders: Headers, scope: "hq" | "feedback" | "pentest" | "setup") {
@@ -775,12 +888,14 @@ export function createDockyardServer(deps: DockyardServerDeps) {
   // 2. Setup Wizard routes (`/api/setup/*`)
   const setupRoutes = new Hono()
     .get("/status", async (c) => {
-      const [setupState, sysCfg, storedToken, tunnelStatus] = await Promise.all([
+      const [setupState, sysCfg, storedToken, tunnelStatus, githubAppSlug] = await Promise.all([
         getSetupState(deps.db),
         getSystemConfig(deps.db),
         getSettingJson<{ expiresAt: string }>(deps.db, SETTINGS_SETUP_TOKEN),
         deps.cloudflared ? deps.cloudflared.getStatus().catch(() => null) : Promise.resolve(null),
+        deps.vault.getSystemSecret("github_app_slug").catch(() => undefined),
       ]);
+      const cleanGhSlug = githubAppSlug?.trim() || null;
       return c.json(
         {
           setupComplete: setupState.setupComplete,
@@ -788,6 +903,10 @@ export function createDockyardServer(deps: DockyardServerDeps) {
           domain: sysCfg.domain,
           ownerEmail: sysCfg.ownerEmail,
           quickTunnelUrl: tunnelStatus?.quickTunnelUrl ?? null,
+          githubAppSlug: cleanGhSlug,
+          githubInstallUrl: cleanGhSlug
+            ? `https://github.com/apps/${encodeURIComponent(cleanGhSlug)}/installations/new`
+            : null,
           steps: setupState,
           tokenExpiresAt: storedToken?.expiresAt ?? null,
         },
@@ -871,15 +990,29 @@ export function createDockyardServer(deps: DockyardServerDeps) {
         return c.json({ error: "GitHub adapter is unavailable" }, 503);
       }
       const body = c.req.valid("json");
+      const sysCfg = await getSystemConfig(deps.db);
       const base = body.publicBaseUrl.replace(/\/+$/, "");
+      // Use permanent `https://hq.<domain>` for the GitHub App homepage & webhook URL
+      // whenever Cloudflare mode has a public domain, while keeping callbackUrl on the
+      // currently reachable setup origin so the browser redirect preserves sessionStorage!
+      const permanentBase =
+        sysCfg.mode === "cloudflare" && sysCfg.domain && sysCfg.domain !== "localhost"
+          ? `https://hq.${sysCfg.domain}`
+          : base;
       const manifest = deps.github.buildAppManifest({
         name: body.name ?? "Dockyard Factory",
-        url: base,
+        url: permanentBase,
         callbackUrl: `${base}/api/setup/github/callback`,
-        webhookUrl: `${base}/hooks/github`,
+        webhookUrl: `${permanentBase}/hooks/github`,
       });
-      const state = randomBytes(16).toString("hex");
-      await setSettingJson(deps.db, "setup.github_manifest_state", state, clock.nowIso());
+      const state = randomBytes(32).toString("hex");
+      const expiresAt = new Date(clock.now().getTime() + 15 * 60 * 1000).toISOString();
+      await setSettingJson(
+        deps.db,
+        "setup.github_manifest_state",
+        { stateHash: sha256Hex(state), expiresAt },
+        clock.nowIso(),
+      );
       return c.json(
         {
           manifest,
@@ -898,11 +1031,27 @@ export function createDockyardServer(deps: DockyardServerDeps) {
         return c.json({ error: "Missing GitHub manifest callback code" }, 400);
       }
 
-      const expectedState = await getSettingJson<string>(deps.db, "setup.github_manifest_state");
+      // Top-level browser redirect from github.com carries no Authorization or setup-token header;
+      // strictly authenticate via the cryptographically random one-time `state` nonce!
       const providedState = c.req.query("state")?.trim();
-      if (expectedState && providedState && expectedState !== providedState) {
-        return c.json({ error: "Invalid OAuth/manifest state" }, 400);
+      const storedState = await getSettingJson<{ stateHash?: string; expiresAt?: string }>(
+        deps.db,
+        "setup.github_manifest_state",
+      );
+      const expMs = storedState?.expiresAt ? Date.parse(storedState.expiresAt) : Number.NaN;
+      const isStateValid =
+        Boolean(providedState) &&
+        Boolean(storedState?.stateHash) &&
+        !Number.isNaN(expMs) &&
+        clock.now().getTime() < expMs &&
+        timingSafeEqualStrings(sha256Hex(providedState ?? ""), storedState?.stateHash ?? "");
+
+      if (!isStateValid) {
+        return c.json({ error: "Invalid, missing, or expired GitHub manifest state" }, 401);
       }
+
+      // Consume one-time state nonce immediately to prevent replay
+      await setSettingJson(deps.db, "setup.github_manifest_state", null, clock.nowIso());
 
       const converted = await deps.github.exchangeManifestCode(code);
       await deps.vault.setSystemSecret("github_app_id", String(converted.id));
@@ -918,7 +1067,7 @@ export function createDockyardServer(deps: DockyardServerDeps) {
 
       if ((c.req.header("accept") ?? "").includes("text/html")) {
         return c.redirect(
-          state.setupComplete ? "/settings?github=connected" : "/setup?github=connected",
+          state.setupComplete ? "/settings?github=connected" : "/setup?github=connected&step=2",
           302,
         );
       }
@@ -952,16 +1101,59 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       }
 
       const zones = await deps.cloudflare.listZones(body.apiToken);
-      const selectedZone =
-        zones.find((z) =>
-          body.zoneId ? z.id === body.zoneId : body.domain ? z.name === body.domain : false,
-        ) ?? zones[0];
+      if (zones.length === 0) {
+        return c.json(
+          {
+            error:
+              "No accessible Cloudflare zones found for this API token. Ensure Zone: Read and Zone: DNS Edit permissions are granted.",
+          },
+          400,
+        );
+      }
+
+      const requestedDomain = body.domain?.trim().toLowerCase();
+      let selectedZone: (typeof zones)[number] | undefined;
+      if (body.zoneId) {
+        selectedZone = zones.find((z) => z.id === body.zoneId);
+        if (!selectedZone) {
+          return c.json(
+            {
+              error: `Cloudflare zone "${body.zoneId}" not found. Accessible zones: ${zones.map((z) => z.name).join(", ")}`,
+            },
+            400,
+          );
+        }
+      } else if (requestedDomain) {
+        selectedZone =
+          zones.find((z) => z.name.toLowerCase() === requestedDomain) ??
+          zones
+            .filter((z) => requestedDomain.endsWith(`.${z.name.toLowerCase()}`))
+            .sort((a, b) => b.name.length - a.name.length)[0];
+        if (!selectedZone) {
+          return c.json(
+            {
+              error: `Domain "${requestedDomain}" does not match any accessible Cloudflare zone (${zones.map((z) => z.name).join(", ")}).`,
+            },
+            400,
+          );
+        }
+      } else {
+        selectedZone = zones[0];
+      }
 
       if (!selectedZone) {
         return c.json({ error: "No accessible Cloudflare zones found for this API token" }, 400);
       }
 
-      const accountId = body.accountId ?? selectedZone.accountId;
+      let accountId = body.accountId ?? selectedZone.accountId;
+      if (!accountId) {
+        const accounts = await deps.cloudflare.listAccounts(body.apiToken).catch(() => []);
+        accountId = accounts[0]?.id ?? "";
+      }
+      if (!accountId) {
+        return c.json({ error: "Could not auto-discover Cloudflare Account ID from token." }, 400);
+      }
+
       const ztStatus = await deps.cloudflare.checkZeroTrustStatus(accountId, body.apiToken);
       if (!ztStatus.active) {
         return c.json(
@@ -970,7 +1162,9 @@ export function createDockyardServer(deps: DockyardServerDeps) {
             zeroTrustActive: false,
             activationUrl: ztStatus.activationUrl,
             zones,
-            message: "Cloudflare Zero Trust Free is not active on this account yet.",
+            message:
+              ztStatus.permissionError ??
+              "Cloudflare Zero Trust Free is not active on this account yet.",
           },
           409,
         );
@@ -984,10 +1178,11 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       await deps.vault.setSystemSecret(CLOUDFLARE_TUNNEL_TOKEN_VAULT_KEY, tunnel.tunnelToken);
 
       const currentCfg = await getSystemConfig(deps.db);
+      const resolvedDomain = requestedDomain ?? selectedZone.name;
       const nextCfg = parseSystemConfig({
         ...currentCfg,
         mode: "cloudflare",
-        domain: body.domain ?? selectedZone.name,
+        domain: resolvedDomain,
         cloudflareAccountId: accountId,
         cloudflareZoneId: selectedZone.id,
         cloudflareTunnelId: tunnel.tunnelId,
@@ -1000,29 +1195,65 @@ export function createDockyardServer(deps: DockyardServerDeps) {
         await setSettingJson(deps.db, SETTINGS_CF_ACCESS_AUD, body.accessAud, nowIso);
       }
 
-      await syncCloudflareIfEnabled();
+      const synced = await syncCloudflareIfEnabled({
+        preserveExplicitAud: body.accessAud,
+      });
+
+      // Reload Caddy immediately with the new domain and cloudflare mode
+      await deps.deployEngine.syncCaddyConfig();
+
+      const rawReqHost = (c.req.header("x-forwarded-host") ?? c.req.header("host") ?? "")
+        .trim()
+        .toLowerCase();
+      const reqHost = rawReqHost.includes(":")
+        ? rawReqHost.slice(0, rawReqHost.indexOf(":"))
+        : rawReqHost;
+      const viaQuickTunnel = reqHost.endsWith(".trycloudflare.com");
 
       let permanentTunnelSwapped = false;
+      let swapScheduled = false;
       if (deps.cloudflared) {
-        const swap = await deps.cloudflared.swapToPermanentTunnel();
-        permanentTunnelSwapped = swap.connected;
+        if (viaQuickTunnel) {
+          // Defer swapping `dockyard-cloudflared` briefly so this HTTP 200 JSON response
+          // flushes cleanly across the active Quick Tunnel before the container is replaced!
+          const manager = deps.cloudflared;
+          setTimeout(() => {
+            void manager.swapToPermanentTunnel().catch((err) => {
+              logger.error("Deferred swap to permanent Cloudflare Tunnel failed", {
+                error: err instanceof Error ? err.message : String(err),
+              });
+            });
+          }, 750);
+          permanentTunnelSwapped = true;
+          swapScheduled = true;
+        } else {
+          const swap = await deps.cloudflared.swapToPermanentTunnel();
+          permanentTunnelSwapped = swap.connected;
+        }
       }
 
       const state = await getSetupState(deps.db);
       state.cloudflareConfigured = true;
       await setSettingJson(deps.db, SETTINGS_SETUP_STATE, state, nowIso);
-      await recordAudit(auth.principal.email, "setup.cloudflare.connected", selectedZone.name, {
+      await recordAudit(auth.principal.email, "setup.cloudflare.connected", resolvedDomain, {
         tunnelId: tunnel.tunnelId,
       });
+
+      const finalAud =
+        synced?.hqAud ?? (await getSettingJson<string>(deps.db, SETTINGS_CF_ACCESS_AUD));
 
       return c.json(
         {
           ok: true,
           zeroTrustActive: true,
+          domain: resolvedDomain,
+          hqUrl: `https://hq.${resolvedDomain}`,
           teamDomain: ztStatus.teamDomain,
+          accessAudConfigured: Boolean(finalAud),
           zone: selectedZone,
           tunnelId: tunnel.tunnelId,
           permanentTunnelSwapped,
+          swapScheduled,
         },
         200,
       );
@@ -1096,7 +1327,7 @@ export function createDockyardServer(deps: DockyardServerDeps) {
         });
       }
 
-      // Probe 4: Cloudflare Access JWT / JWKS
+      // Probe 4: Cloudflare Access JWT / JWKS + AUD
       if (sysCfg.mode === "local") {
         probes.push({
           id: "cf_access_jwt",
@@ -1107,17 +1338,20 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       } else {
         try {
           const team = sysCfg.cloudflareTeamDomain;
+          const expectedAud = await getSettingJson<string>(deps.db, SETTINGS_CF_ACCESS_AUD);
           const jwks =
             deps.jwksOverride ??
             (team && deps.cloudflare ? await deps.cloudflare.fetchJwks(team) : { keys: [] });
-          const ok = Boolean(team && jwks.keys.length > 0);
+          const ok = Boolean(team && jwks.keys.length > 0 && expectedAud);
           probes.push({
             id: "cf_access_jwt",
             name: "Cloudflare Access JWT",
             ok,
             message: ok
-              ? `Fetched ${jwks.keys.length} RSA signing key(s) from ${team}`
-              : "Missing Cloudflare Access team domain or empty JWKS",
+              ? `Fetched ${jwks.keys.length} RSA signing key(s) from ${team} and HQ AUD tag is configured`
+              : !team || jwks.keys.length === 0
+                ? "Missing Cloudflare Access team domain or empty JWKS"
+                : "Cloudflare Access Application AUD tag is not configured yet (re-run Cloudflare connect)",
           });
         } catch (error) {
           probes.push({
@@ -1209,13 +1443,8 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       state.setupComplete = true;
       state.completedAt = nowIso;
       await setSettingJson(deps.db, SETTINGS_SETUP_STATE, state, nowIso);
-      // Invalidate setup token once setup is complete
-      await setSettingJson(
-        deps.db,
-        SETTINGS_SETUP_TOKEN,
-        { tokenHash: "", expiresAt: "1970-01-01T00:00:00.000Z" },
-        nowIso,
-      );
+      // Invalidate all active setup tokens once setup is complete
+      await clearSetupTokens(deps.db, nowIso);
       await deps.deployEngine.syncCaddyConfig().catch(() => {});
       await recordAudit(auth.principal.email, "setup.completed", "dockyard");
 
@@ -1347,6 +1576,9 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       createStarterWorkspace(workspaceDir, body.slug, body.db, {
         templateId: body.templateId,
         archetype: body.archetype,
+        visibility: body.visibility,
+        startersDir: deps.startersDir,
+        guidesDir: deps.guidesDir,
       });
 
       const starterYaml = parseAppYaml(readFileSync(join(workspaceDir, "app.yaml"), "utf8"));
@@ -1772,13 +2004,24 @@ export function createDockyardServer(deps: DockyardServerDeps) {
       for (const ctr of managed) {
         await deps.docker.stopAndRemoveContainer(ctr.id, 5).catch(() => {});
       }
-      await deps.docker.removeNetwork(getProdNetworkName(slug)).catch(() => {});
+      const caddyName = deps.caddyContainerName ?? "dockyard-caddy";
+      const prodNet = getProdNetworkName(slug);
+      await deps.docker.detachNetwork(prodNet, caddyName, true).catch(() => {});
+      if (deps.selfContainerId) {
+        await deps.docker.detachNetwork(prodNet, deps.selfContainerId, true).catch(() => {});
+      }
+      await deps.docker.removeNetwork(prodNet).catch(() => {});
 
       const appPreviews = await deps.db.query.deployments.findMany({
         where: and(eq(deployments.appId, appRow.id), eq(deployments.kind, "preview")),
       });
       for (const preview of appPreviews) {
-        await deps.docker.removeNetwork(getPreviewNetworkName(slug, preview.ref)).catch(() => {});
+        const previewNet = getPreviewNetworkName(slug, preview.ref);
+        await deps.docker.detachNetwork(previewNet, caddyName, true).catch(() => {});
+        if (deps.selfContainerId) {
+          await deps.docker.detachNetwork(previewNet, deps.selfContainerId, true).catch(() => {});
+        }
+        await deps.docker.removeNetwork(previewNet).catch(() => {});
       }
 
       await deps.vault.deleteAllAppSecrets(slug);

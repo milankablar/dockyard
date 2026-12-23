@@ -11,6 +11,16 @@
         "typescript": "^5.8.3",
       },
     },
+    "packages/cli": {
+      "name": "@dockyard/cli",
+      "version": "0.1.0",
+      "bin": {
+        "dockyard": "./src/index.ts",
+      },
+      "dependencies": {
+        "@dockyard/core": "workspace:*",
+      },
+    },
     "packages/core": {
       "name": "@dockyard/core",
       "version": "0.1.0",
@@ -112,6 +122,8 @@
     "@biomejs/cli-win32-arm64": ["@biomejs/cli-win32-arm64@2.6.12", "", { "os": "win32", "cpu": "arm64" }, "sha512-1vENcqyuHk6T7BhHofv5WwEjqJe4l2GFYEsSuWdLPqeliWMuS4/DLJ7tE759KlVukKcX9W1+u22Wngfr/7w5lQ=="],
 
     "@biomejs/cli-win32-x64": ["@biomejs/cli-win32-x64@2.6.12", "", { "os": "win32", "cpu": "x64" }, "sha512-qhKrlRlhBo0gnkcWEgewBMBnq9Czv79vZvywR6PtVPO72KLdLF5pjsL+tOSSxXeCtHCCjObsEg+RLjF3L33sNw=="],
+
+    "@dockyard/cli": ["@dockyard/cli@workspace:packages/cli"],
 
     "@dockyard/core": ["@dockyard/core@workspace:packages/core"],
 

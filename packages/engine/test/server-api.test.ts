@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,11 +14,16 @@ import {
 } from "@dockyard/core";
 import { hc } from "hono/client";
 import {
+  CloudflaredManager,
   createDockyardServer,
   DeployEngine,
   type DockyardApiType,
   mintSetupToken,
+  RealCloudflareAdapter,
+  RealGitHubAdapter,
+  resolveSelfContainerAndDataVolume,
   SETTINGS_CF_ACCESS_AUD,
+  SETTINGS_CF_ACCESS_AUD_BY_HOST,
   SETTINGS_SYSTEM_CONFIG,
   setSettingJson,
   VAULT_FEEDBACK_API_TOKEN,
@@ -551,9 +557,473 @@ describe("Typed Hono RPC Server API", () => {
       expect(previewOwner.status).toBe(200);
       expect(previewOwner.headers.get("x-dockyard-user-role")).toBe("owner");
 
+      // 6. Per-app Access AUD map: gated app with distinct Cloudflare Access AUD enforces its own AUD
+      await setSettingJson(
+        dbHandle.db,
+        SETTINGS_CF_ACCESS_AUD_BY_HOST,
+        {
+          "hq.example.com": "aud-tag-123",
+          "photos.example.com": "aud-photos-456",
+          "draft--*.example.com": "aud-draft-789",
+        },
+        now,
+      );
+      const photosJwt = await signTestCfAccessJwt({
+        privateKey: keyPair.privateKey,
+        kid: keyPair.kid,
+        payload: {
+          email: "sister@example.com",
+          iss: "https://myteam.cloudflareaccess.com",
+          aud: ["aud-photos-456"],
+          exp: clock.nowSeconds() + 3600,
+        },
+      });
+      // HQ AUD is rejected for photos.example.com when photos has its own AUD
+      const wrongAudForPhotos = await app.request("/internal/auth", {
+        headers: {
+          "X-Forwarded-Host": "photos.example.com",
+          "X-Forwarded-Uri": "/",
+          "Cf-Access-Jwt-Assertion": familyJwt,
+        },
+      });
+      expect(wrongAudForPhotos.status).toBe(401);
+
+      const rightAudForPhotos = await app.request("/internal/auth", {
+        headers: {
+          "X-Forwarded-Host": "photos.example.com",
+          "X-Forwarded-Uri": "/",
+          "Cf-Access-Jwt-Assertion": photosJwt,
+        },
+      });
+      expect(rightAudForPhotos.status).toBe(200);
+      expect(rightAudForPhotos.headers.get("x-dockyard-user-role")).toBe("member");
+
       dbHandle.close();
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
+  });
+
+  it("authenticates GitHub App manifest callback via one-time state nonce, auto-discovers Cloudflare AUD & reloads Caddy, and passes all 6 live probes", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "dockyard-live-setup-"));
+    try {
+      const dataDir = join(tempRoot, "data");
+      const keysDir = join(tempRoot, "keys");
+      const dbHandle = openDatabase(join(dataDir, "factory.db"));
+      const vault = new AgeVault({
+        vaultPath: join(dataDir, "secrets.enc"),
+        masterKeyPath: join(keysDir, "master.key"),
+      });
+      await vault.ensureInitialized();
+
+      const docker = new FakeDockerAdapter();
+      await docker.ensureNetwork("dockyard_control");
+      await docker.createAndStartContainer({
+        name: "dockyard-caddy",
+        imageTag: "caddy:2-alpine",
+        networkName: "dockyard_control",
+        memoryBytes: 64 * 1024 * 1024,
+      });
+
+      const caddy = new FakeCaddyAdapter();
+      const clock = new FakeClock("2026-12-23T12:00:00.000Z");
+
+      const ghKeyPair = generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      const fakeGhPem = String(ghKeyPair.privateKey);
+      const fakeGhWebhookSecret = ["whsec", "manifest", "test", "secret"].join("_");
+      const fakeGhClientSecret = ["ghcs", "manifest", "test", "secret"].join("_");
+
+      const github = new RealGitHubAdapter({
+        getCredentials: async () => {
+          const appId = await vault.getSystemSecret("github_app_id");
+          const privateKeyPem = await vault.getSystemSecret("github_app_pem");
+          return appId && privateKeyPem ? { appId, privateKeyPem } : null;
+        },
+        clock,
+        fetchFn: (async (url: string | URL) => {
+          if (String(url).includes("/app-manifests/gh_code_ok/conversions")) {
+            return new Response(
+              JSON.stringify({
+                id: 777123,
+                slug: "dockyard-factory-test",
+                name: "Dockyard Factory",
+                client_id: "Iv1.testclient",
+                client_secret: fakeGhClientSecret,
+                pem: fakeGhPem,
+                webhook_secret: fakeGhWebhookSecret,
+                html_url: "https://github.com/apps/dockyard-factory-test",
+              }),
+              { status: 201 },
+            );
+          }
+          return new Response(JSON.stringify({}), { status: 200 });
+        }) as typeof fetch,
+      });
+
+      const cfKeyPair = await generateTestRsaKeyPair("kid-live-1");
+      const createdPolicies = new Map<string, { id: string; name: string }>();
+      const createdApps: Array<{
+        id: string;
+        aud: string;
+        name: string;
+        domain: string;
+        policies: Array<{ id: string; name: string }>;
+      }> = [];
+      let tunnelIngressRules: unknown[] = [];
+
+      const cloudflare = new RealCloudflareAdapter({
+        getApiToken: () => vault.getSystemSecret("cloudflare_api_token"),
+        clock,
+        fetchFn: (async (url: string | URL, init?: RequestInit) => {
+          const u = String(url);
+          const method = (init?.method ?? "GET").toUpperCase();
+
+          if (u.endsWith("/user/tokens/verify")) {
+            return Response.json({ success: true, result: { id: "tok1", status: "active" } });
+          }
+          if (u.includes("/zones?per_page=50")) {
+            return Response.json({
+              success: true,
+              result: [
+                {
+                  id: "zone_live_1",
+                  name: "myfactory.dev",
+                  status: "active",
+                  account: { id: "acc_live_1", name: "Personal" },
+                },
+              ],
+            });
+          }
+          if (u.endsWith("/accounts/acc_live_1/access/organizations")) {
+            return Response.json({
+              success: true,
+              result: { auth_domain: "myfactory.cloudflareaccess.com" },
+            });
+          }
+          if (u.includes("/cfd_tunnel?name=")) {
+            return Response.json({ success: true, result: [] });
+          }
+          if (u.endsWith("/accounts/acc_live_1/cfd_tunnel") && method === "POST") {
+            return Response.json({ success: true, result: { id: "tun_live_99" } });
+          }
+          if (u.endsWith("/cfd_tunnel/tun_live_99/token")) {
+            return Response.json({ success: true, result: "cf_perm_tunnel_tok_live" });
+          }
+          if (u.endsWith("/cfd_tunnel/tun_live_99/configurations") && method === "GET") {
+            return Response.json({
+              success: true,
+              result: { config: { ingress: tunnelIngressRules } },
+            });
+          }
+          if (u.endsWith("/cfd_tunnel/tun_live_99/configurations") && method === "PUT") {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+              config?: { ingress?: unknown[] };
+            };
+            tunnelIngressRules = parsed.config?.ingress ?? [];
+            return Response.json({ success: true, result: {} });
+          }
+          if (u.includes("/dns_records") && method === "GET") {
+            return Response.json({ success: true, result: [] });
+          }
+          if (u.includes("/dns_records") && method === "POST") {
+            return Response.json({ success: true, result: { id: "dns_created_1" } });
+          }
+          if (u.endsWith("/access/policies") && method === "GET") {
+            return Response.json({
+              success: true,
+              result: Array.from(createdPolicies.values()).map((p) => ({
+                id: p.id,
+                name: p.name,
+                decision: "allow",
+                include: [],
+              })),
+            });
+          }
+          if (u.endsWith("/access/policies") && method === "POST") {
+            const body = JSON.parse(String(init?.body ?? "{}")) as { name: string };
+            const id = `pol_${createdPolicies.size + 1}`;
+            createdPolicies.set(id, { id, name: body.name });
+            return Response.json({ success: true, result: { id } });
+          }
+          if (u.endsWith("/access/apps") && method === "GET") {
+            return Response.json({ success: true, result: createdApps });
+          }
+          if (u.endsWith("/access/apps") && method === "POST") {
+            const body = JSON.parse(String(init?.body ?? "{}")) as {
+              name: string;
+              domain: string;
+              policies?: Array<{ id: string }>;
+            };
+            const id = `app_${createdApps.length + 1}`;
+            const aud = `aud_auto_${body.name.replace(/[^a-z0-9]/gi, "_")}`;
+            createdApps.push({
+              id,
+              aud,
+              name: body.name,
+              domain: body.domain,
+              policies: (body.policies ?? []).map((p) => ({
+                id: p.id,
+                name: createdPolicies.get(p.id)?.name ?? "",
+              })),
+            });
+            return Response.json({ success: true, result: { id, aud } });
+          }
+          if (u.endsWith("/cdn-cgi/access/certs")) {
+            return Response.json({ keys: [cfKeyPair.jwk] });
+          }
+          return Response.json({ success: true, result: {} });
+        }) as typeof fetch,
+      });
+
+      const cloudflared = new CloudflaredManager({
+        docker,
+        vault,
+        pollIntervalMs: 5,
+      });
+
+      const deployEngine = new DeployEngine({
+        db: dbHandle.db,
+        vault,
+        docker,
+        caddy,
+        clock,
+        config: {
+          mode: "local",
+          domain: "localhost",
+          syncSystemConfigFromDb: true,
+          dataDir,
+          dataMountMode: "volume",
+          dataVolumeName: "dockyard_data",
+          healthcheckFetcher: async () => new Response("ok", { status: 200 }),
+        },
+      });
+
+      const { app } = createDockyardServer({
+        db: dbHandle.db,
+        vault,
+        docker,
+        caddy,
+        deployEngine,
+        github,
+        cloudflare,
+        cloudflared,
+        clock,
+        dataDir,
+        keysDir,
+      });
+
+      // Boot mints Token A, then --setup-token mints Token B; BOTH stay valid before completion!
+      const { token: tokenA } = await mintSetupToken(dbHandle.db, clock);
+      const { token: tokenB } = await mintSetupToken(dbHandle.db, clock);
+
+      // Step 1: Save cloudflare mode using Token A
+      const modeRes = await app.request("/api/setup/mode", {
+        method: "POST",
+        headers: {
+          "X-Dockyard-Setup-Token": tokenA,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          mode: "cloudflare",
+          domain: "myfactory.dev",
+          ownerEmail: "owner@myfactory.dev",
+        }),
+      });
+      expect(modeRes.status).toBe(200);
+
+      // Step 2a: Generate GitHub manifest using Token B -> webhook points to permanent hq.myfactory.dev!
+      const manifestRes = await app.request("/api/setup/github/manifest", {
+        method: "POST",
+        headers: {
+          "X-Dockyard-Setup-Token": tokenB,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "Dockyard Factory",
+          publicBaseUrl: "https://quick-boot-123.trycloudflare.com",
+        }),
+      });
+      expect(manifestRes.status).toBe(200);
+      const manifestBody = (await manifestRes.json()) as {
+        state: string;
+        manifest: { redirect_url: string; hook_attributes: { url: string }; url: string };
+      };
+      expect(manifestBody.manifest.redirect_url).toBe(
+        "https://quick-boot-123.trycloudflare.com/api/setup/github/callback",
+      );
+      expect(manifestBody.manifest.hook_attributes.url).toBe(
+        "https://hq.myfactory.dev/hooks/github",
+      );
+      expect(manifestBody.manifest.url).toBe("https://hq.myfactory.dev");
+
+      // Callback without state -> 401!
+      const noStateRes = await app.request("/api/setup/github/callback?code=gh_code_ok");
+      expect(noStateRes.status).toBe(401);
+
+      // Callback with wrong state -> 401!
+      const wrongStateRes = await app.request(
+        "/api/setup/github/callback?code=gh_code_ok&state=wrongstate",
+      );
+      expect(wrongStateRes.status).toBe(401);
+
+      // Top-level browser redirect from github.com (NO auth or setup-token headers!) with valid one-time state -> 302!
+      const okCallbackRes = await app.request(
+        `/api/setup/github/callback?code=gh_code_ok&state=${manifestBody.state}`,
+        { headers: { Accept: "text/html,application/xhtml+xml" } },
+      );
+      expect(okCallbackRes.status).toBe(302);
+      expect(okCallbackRes.headers.get("location")).toBe("/setup?github=connected&step=2");
+      expect(await vault.getSystemSecret("github_app_id")).toBe("777123");
+      expect(await vault.getSystemSecret("github_app_pem")).toBe(fakeGhPem);
+
+      // Replaying the same one-time state nonce -> 401!
+      const replayRes = await app.request(
+        `/api/setup/github/callback?code=gh_code_ok&state=${manifestBody.state}`,
+      );
+      expect(replayRes.status).toBe(401);
+
+      // Step 2b: Mismatched domain returns clear 400 (never silently picks unrelated zone!)
+      const badDomainRes = await app.request("/api/setup/cloudflare", {
+        method: "POST",
+        headers: {
+          "X-Dockyard-Setup-Token": tokenB,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          apiToken: "cf_valid_token",
+          domain: "unrelated-domain.org",
+        }),
+      });
+      expect(badDomainRes.status).toBe(400);
+
+      // Step 2c: Connect Cloudflare WITHOUT manual accountId or accessAud -> auto-discovers everything!
+      const cfRes = await app.request("/api/setup/cloudflare", {
+        method: "POST",
+        headers: {
+          "X-Dockyard-Setup-Token": tokenB,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          apiToken: "cf_valid_token",
+          domain: "myfactory.dev",
+        }),
+      });
+      expect(cfRes.status).toBe(200);
+      const cfBodyText = await cfRes.text();
+      // NEVER leak API token or tunnel token in HTTP response!
+      expect(cfBodyText).not.toContain("cf_valid_token");
+      expect(cfBodyText).not.toContain("cf_perm_tunnel_tok_live");
+      const cfBody = JSON.parse(cfBodyText) as {
+        ok: boolean;
+        domain: string;
+        hqUrl: string;
+        accessAudConfigured: boolean;
+        permanentTunnelSwapped: boolean;
+      };
+      expect(cfBody.ok).toBe(true);
+      expect(cfBody.domain).toBe("myfactory.dev");
+      expect(cfBody.hqUrl).toBe("https://hq.myfactory.dev");
+      expect(cfBody.accessAudConfigured).toBe(true);
+      expect(cfBody.permanentTunnelSwapped).toBe(true);
+
+      // Verify tunnel ingress configured + cloudflared pulled & swapped with TUNNEL_TOKEN in env (not CLI) + Caddy reloaded!
+      expect(tunnelIngressRules).toEqual([
+        { hostname: "*.myfactory.dev", service: "http://dockyard-caddy:8080" },
+        { service: "http_status:404" },
+      ]);
+      expect(docker.pulledImages.some((i) => i.startsWith("cloudflare/cloudflared:"))).toBe(true);
+      const cfdInspect = await docker.inspectContainer("dockyard-cloudflared");
+      expect(cfdInspect?.env.TUNNEL_TOKEN).toBe("cf_perm_tunnel_tok_live");
+      expect(cfdInspect?.cmd.join(" ")).not.toContain("cf_perm_tunnel_tok_live");
+
+      const latestCaddyCfg = await caddy.getConfig();
+      expect(JSON.stringify(latestCaddyCfg)).toContain("hq.myfactory.dev");
+
+      // Step 2d: Run all 6 live preflight probes -> ALL 6 PASS!
+      const preflightRes = await app.request("/api/setup/preflight", {
+        method: "POST",
+        headers: { "X-Dockyard-Setup-Token": tokenA },
+      });
+      expect(preflightRes.status).toBe(200);
+      const preflight = (await preflightRes.json()) as {
+        passed: boolean;
+        probes: Array<{ id: string; ok: boolean; message: string }>;
+      };
+      expect(preflight.probes).toHaveLength(6);
+      expect(preflight.passed).toBe(true);
+
+      // Confirm recovery key and complete setup -> invalidates BOTH Token A and Token B!
+      await app.request("/api/setup/recovery-key/confirm", {
+        method: "POST",
+        headers: { "X-Dockyard-Setup-Token": tokenA },
+      });
+      const completeRes = await app.request("/api/setup/complete", {
+        method: "POST",
+        headers: { "X-Dockyard-Setup-Token": tokenB },
+      });
+      expect(completeRes.status).toBe(200);
+
+      // Both tokens are now rejected
+      expect(
+        (
+          await app.request("/api/setup/recovery-key", {
+            headers: { "X-Dockyard-Setup-Token": tokenA },
+          })
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await app.request("/api/setup/recovery-key", {
+            headers: { "X-Dockyard-Setup-Token": tokenB },
+          })
+        ).status,
+      ).toBe(401);
+
+      dbHandle.close();
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("dynamically resolves custom Compose-prefixed Docker data volume name from the running dockyard container", async () => {
+    const docker = new FakeDockerAdapter();
+    await docker.ensureNetwork("custom_dockyard_control");
+    const created = await docker.createAndStartContainer({
+      name: "dockyard",
+      imageTag: "ghcr.io/milankablar/dockyard:latest",
+      networkName: "custom_dockyard_control",
+      memoryBytes: 256 * 1024 * 1024,
+      mounts: [
+        { type: "volume", volumeName: "customproj_dockyard_data", target: "/data" },
+        { type: "volume", volumeName: "customproj_dockyard_keys", target: "/keys" },
+      ],
+    });
+
+    const resolved = await resolveSelfContainerAndDataVolume(docker, {
+      dataDir: "/data",
+      env: { HOSTNAME: created.containerId },
+      inDocker: true,
+    });
+    expect(resolved.selfContainerId).toBe(created.containerId);
+    expect(resolved.dataVolumeName).toBe("customproj_dockyard_data");
+
+    const overridden = await resolveSelfContainerAndDataVolume(docker, {
+      dataDir: "/data",
+      env: { HOSTNAME: created.containerId, DOCKYARD_DATA_VOLUME: "explicit_vol" },
+      inDocker: true,
+    });
+    expect(overridden.dataVolumeName).toBe("explicit_vol");
+
+    const hostFallback = await resolveSelfContainerAndDataVolume(docker, {
+      dataDir: "/data",
+      env: {},
+      inDocker: false,
+    });
+    expect(hostFallback.selfContainerId).toBeNull();
+    expect(hostFallback.dataVolumeName).toBe("dockyard_data");
   });
 });

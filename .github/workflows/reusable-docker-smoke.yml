@@ -1,0 +1,76 @@
+name: Reusable Docker Smoke Test
+
+on:
+  workflow_call:
+    inputs:
+      app-slug:
+        description: Application slug for temporary image tag
+        required: false
+        type: string
+        default: app
+      port:
+        description: Container port declared in app.yaml
+        required: false
+        type: number
+        default: 3000
+      healthcheck-path:
+        description: Healthcheck HTTP path
+        required: false
+        type: string
+        default: /healthz
+
+permissions:
+  contents: read
+
+jobs:
+  docker-smoke:
+    name: Docker Build & /healthz Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build root Dockerfile
+        env:
+          APP_SLUG: ${{ inputs.app-slug }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          docker build \
+            --build-arg "SOURCE_COMMIT=${COMMIT_SHA}" \
+            -t "dockyard-smoke/${APP_SLUG}:ci" \
+            .
+
+      - name: Boot container and verify /healthz
+        env:
+          APP_SLUG: ${{ inputs.app-slug }}
+          APP_PORT: ${{ inputs.port }}
+          HEALTH_PATH: ${{ inputs.healthcheck-path }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          CONTAINER_NAME="smoke-${APP_SLUG}-ci"
+          cleanup() {
+            docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d \
+            --name "${CONTAINER_NAME}" \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges \
+            -e "PORT=${APP_PORT}" \
+            -e "DOCKYARD_COMMIT=${COMMIT_SHA}" \
+            -p "127.0.0.1:18088:${APP_PORT}" \
+            "dockyard-smoke/${APP_SLUG}:ci"
+
+          for i in $(seq 1 30); do
+            BODY="$(curl -fsS "http://127.0.0.1:18088${HEALTH_PATH}" 2>/dev/null || true)"
+            if echo "${BODY}" | grep -qE '"ok"\s*:\s*true'; then
+              echo "Healthcheck passed: ${BODY}"
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "Healthcheck failed for ${HEALTH_PATH}"
+          docker logs "${CONTAINER_NAME}" || true
+          exit 1

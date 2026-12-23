@@ -27,6 +27,7 @@ export interface CloudflareAccessPolicySpec {
 
 export interface CloudflareAccessAppSpec {
   id?: string;
+  aud?: string;
   name: string;
   domain: string;
   policyNames: string[];

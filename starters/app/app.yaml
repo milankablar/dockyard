@@ -1,0 +1,17 @@
+schema: 1
+name: my-dockyard-app
+runtime:
+  port: 3000
+  healthcheck: /healthz
+  db: none
+  memory: 512m
+env:
+  required: []
+  optional: []
+access:
+  default: private
+  public_paths: []
+  protected_paths: []
+template:
+  id: app
+  archetype: tool

@@ -43,3 +43,6 @@ jobs:
 
       - name: Build HQ web bundle
         run: bun run build:hq
+
+      - name: Build standalone CLI binary
+        run: bun run build:cli && ./packages/cli/dist/dockyard --version

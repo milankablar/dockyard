@@ -70,6 +70,12 @@ export type ContainerMountSpec =
       hostPath: string;
       target: string;
       readOnly?: boolean;
+    }
+  | {
+      type: "tmpfs";
+      target: string;
+      mode?: number;
+      sizeBytes?: number;
     };
 
 export interface ContainerPortBinding {
@@ -893,6 +899,24 @@ export class UnixSocketDockerAdapter implements EngineDockerAdapter {
         }
         return volumeMount;
       }
+      if (mount.type === "tmpfs") {
+        const tmpfsMount: Record<string, unknown> = {
+          Type: "tmpfs",
+          Target: mount.target,
+          ReadOnly: false,
+        };
+        const tmpfsOptions: Record<string, unknown> = {};
+        if (typeof mount.mode === "number") {
+          tmpfsOptions.Mode = mount.mode;
+        }
+        if (typeof mount.sizeBytes === "number") {
+          tmpfsOptions.SizeBytes = mount.sizeBytes;
+        }
+        if (Object.keys(tmpfsOptions).length > 0) {
+          tmpfsMount.TmpfsOptions = tmpfsOptions;
+        }
+        return tmpfsMount;
+      }
       return {
         Type: "bind",
         Source: mount.hostPath,
@@ -1218,48 +1242,56 @@ export class UnixSocketDockerAdapter implements EngineDockerAdapter {
     }
 
     const mounts: ContainerMountSpec[] = [];
-    if (raw.HostConfig?.Mounts && raw.HostConfig.Mounts.length > 0) {
-      for (const m of raw.HostConfig.Mounts) {
-        if (!m.Target || !m.Source) {
-          continue;
-        }
-        if (m.Type === "volume") {
-          mounts.push({
-            type: "volume",
-            volumeName: m.Source,
-            subpath: m.VolumeOptions?.Subpath,
-            target: m.Target,
-            readOnly: Boolean(m.ReadOnly),
-          });
-        } else if (m.Type === "bind") {
-          mounts.push({
-            type: "bind",
-            hostPath: m.Source,
-            target: m.Target,
-            readOnly: Boolean(m.ReadOnly),
-          });
-        }
+    const seenTargets = new Set<string>();
+    for (const m of raw.HostConfig?.Mounts ?? []) {
+      if (!m.Target) {
+        continue;
       }
-    } else {
-      for (const m of raw.Mounts ?? []) {
-        if (!m.Destination) {
-          continue;
-        }
-        if (m.Type === "volume" && m.Name) {
-          mounts.push({
-            type: "volume",
-            volumeName: m.Name,
-            target: m.Destination,
-            readOnly: m.RW === false,
-          });
-        } else if (m.Type === "bind" && m.Source) {
-          mounts.push({
-            type: "bind",
-            hostPath: m.Source,
-            target: m.Destination,
-            readOnly: m.RW === false,
-          });
-        }
+      if (m.Type === "volume" && m.Source) {
+        mounts.push({
+          type: "volume",
+          volumeName: m.Source,
+          subpath: m.VolumeOptions?.Subpath,
+          target: m.Target,
+          readOnly: Boolean(m.ReadOnly),
+        });
+        seenTargets.add(m.Target);
+      } else if (m.Type === "bind" && m.Source) {
+        mounts.push({
+          type: "bind",
+          hostPath: m.Source,
+          target: m.Target,
+          readOnly: Boolean(m.ReadOnly),
+        });
+        seenTargets.add(m.Target);
+      } else if (m.Type === "tmpfs") {
+        mounts.push({
+          type: "tmpfs",
+          target: m.Target,
+        });
+        seenTargets.add(m.Target);
+      }
+    }
+    for (const m of raw.Mounts ?? []) {
+      if (!m.Destination || seenTargets.has(m.Destination)) {
+        continue;
+      }
+      if (m.Type === "volume" && m.Name) {
+        mounts.push({
+          type: "volume",
+          volumeName: m.Name,
+          target: m.Destination,
+          readOnly: m.RW === false,
+        });
+        seenTargets.add(m.Destination);
+      } else if (m.Type === "bind" && m.Source) {
+        mounts.push({
+          type: "bind",
+          hostPath: m.Source,
+          target: m.Destination,
+          readOnly: m.RW === false,
+        });
+        seenTargets.add(m.Destination);
       }
     }
 

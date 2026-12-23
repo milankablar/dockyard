@@ -33,6 +33,7 @@ export interface GitHubSyncEngineOptions {
   github: RealGitHubAdapter;
   deployEngine: DeployEngine;
   domain: string;
+  getDomain?: () => Promise<string>;
   workspacesDir: string;
   clock?: Clock;
   logger?: Logger;
@@ -109,6 +110,7 @@ export class GitHubSyncEngine {
   private readonly github: RealGitHubAdapter;
   private readonly deployEngine: DeployEngine;
   private readonly domain: string;
+  private readonly getDomainFn?: () => Promise<string>;
   private readonly workspacesDir: string;
   private readonly clock: Clock;
   private readonly logger: Logger;
@@ -121,6 +123,7 @@ export class GitHubSyncEngine {
     this.github = options.github;
     this.deployEngine = options.deployEngine;
     this.domain = options.domain;
+    this.getDomainFn = options.getDomain;
     this.workspacesDir = options.workspacesDir;
     this.clock = options.clock ?? createSystemClock();
     this.logger = options.logger ?? createNoopLogger();
@@ -359,15 +362,18 @@ export class GitHubSyncEngine {
       contextDir: checkout.contextDir,
     });
 
+    const activeDomain = this.getDomainFn
+      ? (await this.getDomainFn()).trim().toLowerCase()
+      : this.domain;
     const previewHost = getPreviewHostname(
       {
         slug: appRow.slug,
         kind: typeof opts.prNumber === "number" ? "pr" : "draft",
         prNumber: opts.prNumber,
       },
-      this.domain,
+      activeDomain,
     );
-    const scheme = this.domain === "localhost" ? "http" : "https";
+    const scheme = activeDomain === "localhost" ? "http" : "https";
 
     await this.postStatusSafe({
       owner: appRow.repoOwner,

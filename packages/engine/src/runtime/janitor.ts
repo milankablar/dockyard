@@ -27,6 +27,8 @@ export interface JanitorOptions {
   clock?: Clock;
   logger?: Logger;
   dataDir: string;
+  caddyContainerName?: string;
+  selfContainerId?: string | null;
   maxBuildCacheBytes?: number;
   previewMaxAgeMs?: number;
   diskAlertThresholdPercent?: number;
@@ -54,6 +56,8 @@ export class Janitor {
   private readonly clock: Clock;
   private readonly logger: Logger;
   private readonly dataDir: string;
+  private readonly caddyContainerName: string;
+  private readonly selfContainerId: string | null;
   private readonly maxBuildCacheBytes: number;
   private readonly previewMaxAgeMs: number;
   private readonly diskAlertThresholdPercent: number;
@@ -65,6 +69,8 @@ export class Janitor {
     this.clock = options.clock ?? createSystemClock();
     this.logger = options.logger ?? createNoopLogger();
     this.dataDir = options.dataDir;
+    this.caddyContainerName = options.caddyContainerName ?? "dockyard-caddy";
+    this.selfContainerId = options.selfContainerId ?? null;
     this.maxBuildCacheBytes = options.maxBuildCacheBytes ?? DEFAULT_MAX_BUILD_CACHE_BYTES;
     this.previewMaxAgeMs = options.previewMaxAgeMs ?? DEFAULT_PREVIEW_MAX_AGE_MS;
     this.diskAlertThresholdPercent =
@@ -229,10 +235,13 @@ export class Janitor {
 
       if (!refStillActive) {
         const containerName = getPreviewContainerName(appRow.slug, safeRef);
+        const previewNet = getPreviewNetworkName(appRow.slug, safeRef);
         await this.docker.stopAndRemoveContainer(containerName).catch(() => {});
-        await this.docker
-          .removeNetwork(getPreviewNetworkName(appRow.slug, safeRef))
-          .catch(() => {});
+        await this.docker.detachNetwork(previewNet, this.caddyContainerName, true).catch(() => {});
+        if (this.selfContainerId) {
+          await this.docker.detachNetwork(previewNet, this.selfContainerId, true).catch(() => {});
+        }
+        await this.docker.removeNetwork(previewNet).catch(() => {});
         this.safeRemovePreviewDir(appRow.slug, safeRef);
       }
 

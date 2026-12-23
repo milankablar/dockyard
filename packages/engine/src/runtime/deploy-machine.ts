@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chownSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   type AgeVault,
@@ -22,9 +22,11 @@ import {
   generateCaddyConfig,
   type Logger,
   parseMemoryBytes,
+  parseSystemConfig,
   pentestFindings,
   pentestRuns,
   safeParseAppYaml,
+  settings,
 } from "@dockyard/core";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import type { EngineCaddyAdapter } from "../adapters/caddy.ts";
@@ -52,8 +54,21 @@ export interface DeployEngineConfig {
   mode: DockyardMode;
   domain: string;
   lanDirect?: boolean;
+  /**
+   * When true, `syncCaddyConfig()` dynamically reads live mode, domain, lanDirect,
+   * and setupComplete from SQLite `settings` on every reload.
+   */
+  syncSystemConfigFromDb?: boolean;
   dockyardUpstream?: string;
   caddyContainerName?: string;
+  /**
+   * Container ID or name of the running `dockyard` control-plane container when
+   * executing inside Docker. Attached to active app/preview networks so direct
+   * `/healthz`, uptime, and `/internal/wake` probes traverse Docker bridge isolation.
+   */
+  selfContainerId?: string | null;
+  tunnelNetworkName?: string;
+  cloudflaredContainerName?: string;
   caddyAdminSocket?: string;
   caddyAccessLogPath?: string;
   dataDir: string;
@@ -215,8 +230,12 @@ export class DeployEngine {
       | "mode"
       | "domain"
       | "lanDirect"
+      | "syncSystemConfigFromDb"
       | "dockyardUpstream"
       | "caddyContainerName"
+      | "selfContainerId"
+      | "tunnelNetworkName"
+      | "cloudflaredContainerName"
       | "caddyAdminSocket"
       | "caddyAccessLogPath"
       | "dataDir"
@@ -247,8 +266,12 @@ export class DeployEngine {
       mode: deps.config.mode,
       domain: deps.config.domain,
       lanDirect: deps.config.lanDirect ?? false,
+      syncSystemConfigFromDb: deps.config.syncSystemConfigFromDb ?? false,
       dockyardUpstream: deps.config.dockyardUpstream ?? "dockyard:3000",
       caddyContainerName: deps.config.caddyContainerName ?? "dockyard-caddy",
+      selfContainerId: deps.config.selfContainerId ?? null,
+      tunnelNetworkName: deps.config.tunnelNetworkName ?? "net-tunnel",
+      cloudflaredContainerName: deps.config.cloudflaredContainerName ?? "dockyard-cloudflared",
       caddyAdminSocket: deps.config.caddyAdminSocket ?? "unix//run/caddy/admin.sock",
       caddyAccessLogPath: deps.config.caddyAccessLogPath ?? "/var/log/caddy/access.log",
       dataDir: deps.config.dataDir,
@@ -307,6 +330,10 @@ export class DeployEngine {
         process.getuid() === 0
       ) {
         chownSync(hostDataDir, userInfo.uid, userInfo.gid ?? userInfo.uid);
+      } else if (!userInfo.isRoot && userInfo.uid === null) {
+        // Named non-root container users (e.g. `USER bun`, `USER appuser`, `USER node`)
+        // have no numeric UID in image metadata; make the isolated per-app subpath writable.
+        chmodSync(hostDataDir, 0o777);
       }
     } catch (error) {
       this.logger.debug("Skipping data directory ownership alignment", {
@@ -318,14 +345,21 @@ export class DeployEngine {
   }
 
   private async attachCaddyToNetwork(networkName: string): Promise<void> {
-    if (!this.config.caddyContainerName) {
-      return;
+    if (this.config.caddyContainerName) {
+      const caddyInfo = await this.docker.inspectContainer(this.config.caddyContainerName);
+      if (caddyInfo) {
+        await this.docker.attachNetwork(networkName, this.config.caddyContainerName);
+      }
     }
-    const caddyInfo = await this.docker.inspectContainer(this.config.caddyContainerName);
-    if (!caddyInfo) {
-      return;
+    if (this.config.selfContainerId) {
+      await this.docker.attachNetwork(networkName, this.config.selfContainerId).catch((err) => {
+        this.logger.warn("Failed to attach dockyard control plane to network", {
+          networkName,
+          selfContainerId: this.config.selfContainerId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     }
-    await this.docker.attachNetwork(networkName, this.config.caddyContainerName);
   }
 
   private loadAppYaml(input: { contextDir: string; appYamlText?: string }):
@@ -466,7 +500,7 @@ export class DeployEngine {
       dockerfile: opts.dockerfile,
       tag: imageTag,
       sourceCommit: opts.commitSha,
-      memoryLimitBytes: opts.memoryLimitBytes,
+      memoryLimitBytes: Math.max(opts.memoryLimitBytes, 1024 * 1024 * 1024),
       timeoutMs: this.config.buildTimeoutMs,
       onLog: opts.onBuildLog,
     });
@@ -1711,10 +1745,38 @@ export class DeployEngine {
       });
     }
 
+    let effectiveMode = this.config.mode;
+    let effectiveDomain = this.config.domain;
+    let effectiveLanDirect = this.config.lanDirect;
+    let setupComplete = true;
+
+    if (this.config.syncSystemConfigFromDb) {
+      const [sysRow, setupRow] = await Promise.all([
+        this.db.query.settings.findFirst({ where: eq(settings.key, "system.config") }),
+        this.db.query.settings.findFirst({ where: eq(settings.key, "setup.state") }),
+      ]);
+      if (sysRow) {
+        const parsedSys = parseJsonOrNull<unknown>(sysRow.valueJson);
+        if (parsedSys) {
+          const validSys = parseSystemConfig(parsedSys);
+          effectiveMode = validSys.mode;
+          effectiveDomain = validSys.domain;
+          effectiveLanDirect = validSys.lanDirect;
+        }
+      }
+      if (setupRow) {
+        const parsedSetup = parseJsonOrNull<{ setupComplete?: boolean }>(setupRow.valueJson);
+        setupComplete = Boolean(parsedSetup?.setupComplete);
+      } else {
+        setupComplete = false;
+      }
+    }
+
     const config = generateCaddyConfig({
-      mode: this.config.mode,
-      domain: this.config.domain,
-      lanDirect: this.config.lanDirect,
+      mode: effectiveMode,
+      domain: effectiveDomain,
+      lanDirect: effectiveLanDirect,
+      setupComplete,
       dockyardUpstream: this.config.dockyardUpstream,
       adminSocketPath: this.config.caddyAdminSocket,
       accessLogPath: this.config.caddyAccessLogPath,
@@ -1760,7 +1822,26 @@ export class DeployEngine {
     for (const networkName of networksToAttach) {
       await this.docker.ensureNetwork(networkName);
       await this.docker.attachNetwork(networkName, this.config.caddyContainerName);
+      if (this.config.selfContainerId) {
+        await this.docker.attachNetwork(networkName, this.config.selfContainerId).catch(() => {});
+      }
       attached.push(networkName);
+    }
+
+    // Also keep dockyard-caddy attached to net-tunnel whenever cloudflared is present
+    const cloudflaredInfo = this.config.cloudflaredContainerName
+      ? await this.docker.inspectContainer(this.config.cloudflaredContainerName).catch(() => null)
+      : null;
+    if (cloudflaredInfo) {
+      await this.docker.ensureNetwork(this.config.tunnelNetworkName, {
+        internal: false,
+        labels: { "dockyard.role": "tunnel" },
+      });
+      await this.docker.attachNetwork(
+        this.config.tunnelNetworkName,
+        this.config.caddyContainerName,
+      );
+      attached.push(this.config.tunnelNetworkName);
     }
 
     // Brief wait for Caddy admin socket readiness after container start
