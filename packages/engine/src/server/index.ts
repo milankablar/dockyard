@@ -271,6 +271,7 @@ export async function startDockyardControlPlane(options: BootDockyardOptions = {
     restic,
     selfUpgrader,
     metricsCollector,
+    janitor,
     alertAdapter,
     clock,
     dataDir,

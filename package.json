@@ -12,13 +12,16 @@
     "verify": "bun run lint && bun run typecheck && bun run test",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
-    "typecheck": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/tsconfig.tsbuildinfo -p tsconfig.json",
+    "typecheck": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/tsconfig.tsbuildinfo -p tsconfig.json && tsc --noEmit -p packages/hq/tsconfig.json",
+    "build:hq": "bun run --filter @dockyard/hq build",
     "test": "bun test packages",
-    "test:e2e": "bun test tests/e2e --timeout 180000"
+    "test:e2e": "bun test tests/e2e --timeout 180000",
+    "test:e2e:hq": "bun test tests/e2e/hq.e2e.test.ts --timeout 180000"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.0.0",
     "@types/bun": "^1.2.15",
+    "playwright": "^1.59.0",
     "typescript": "^5.8.3"
   }
 }
