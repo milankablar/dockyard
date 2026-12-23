@@ -1,0 +1,23 @@
+{
+  "name": "dockyard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Open-source, self-hosted Personal Software Factory — build, preview, ship, and share apps from any Docker host",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "verify": "bun run lint && bun run typecheck && bun run test",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "typecheck": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/tsconfig.tsbuildinfo -p tsconfig.json",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.0.0",
+    "@types/bun": "^1.2.15",
+    "typescript": "^5.8.3"
+  }
+}
