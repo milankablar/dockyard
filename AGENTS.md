@@ -1,6 +1,6 @@
 # AGENTS.md — Dockyard v2 Contributor Guide
 
-Dockyard v2 is intentionally small (~2,500–3,000 LOC, single Bun package). **Do not re-introduce monorepo bloat or hand-rolled primitives.**
+Dockyard v2 is intentionally lean (~2,850 LOC backend/CLI + ~1,600 LOC HQ UI, single Bun package). **Do not re-introduce monorepo bloat or hand-rolled primitives.**
 
 ## Layout
 
@@ -10,6 +10,7 @@ Dockyard v2 is intentionally small (~2,500–3,000 LOC, single Bun package). **D
 - `web/` — single-bundle React 19 + Tailwind CSS v4 HQ UI
 - `deploy/` — `Dockerfile`, `Dockerfile.scanner`, `compose.yaml`, `install.sh`
 - `starters/` — minimal `web/` and `app/` starters
+- `.github/workflows/` — CI, GHCR multi-arch release, and reusable `@v1` workflows consumed by app repos
 
 ## Guardrails
 

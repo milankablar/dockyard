@@ -1,5 +1,5 @@
 schema: 1
-name: my-dockyard-app
+name: my-app
 feedback: true
 runtime:
   port: 3000
@@ -13,6 +13,3 @@ access:
   default: private
   public_paths: []
   protected_paths: []
-template:
-  id: app
-  archetype: tool

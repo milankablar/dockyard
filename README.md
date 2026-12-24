@@ -1,6 +1,6 @@
 # Dockyard
 
-**Lean, self-hosted Personal Software Factory** (~2,500 lines of TypeScript) — deploy, preview, lock down, monitor, and pentest your apps from any Docker host.
+**Lean, self-hosted Personal Software Factory** (~2,850 LOC backend/CLI + ~1,600 LOC HQ UI, single Bun package) — deploy, preview, lock down, monitor, and pentest your apps from any Docker host.
 
 ## Quickstart (60 seconds)
 
@@ -13,17 +13,29 @@ cd dockyard
 Open **`http://hq.localhost:8080`** and choose:
 
 - **Local (`*.localhost`)**: 1-click instant HQ.
-- **Live Domain (`*.yourdomain.dev`)**: paste a GitHub PAT + scoped Cloudflare API token -> Dockyard provisions your Cloudflare Tunnel, wildcard DNS, and Cloudflare Access gate automatically.
+- **Live Domain (`*.yourdomain.dev`)**: paste a GitHub PAT + scoped Cloudflare API token -> Dockyard provisions your Cloudflare Tunnel, wildcard DNS, and Cloudflare Access gate automatically, then prints your one-time CLI API token and GitHub webhook secret.
+
+### Automatic Deploys & PR Previews (GitHub Webhook)
+
+Point a GitHub repository (or organization) webhook to:
+
+- **Payload URL:** `https://hq.<yourdomain>/api/webhooks/github`
+- **Content type:** `application/json`
+- **Secret:** the webhook secret shown after setup
+- **Events:** `Pushes` + `Pull requests`
+
+Merges to an app's default branch trigger a zero-downtime swap; open/updated PRs spin up auto-sleeping preview containers (`<branch>--<slug>.<yourdomain>`).
 
 ## How It Works (Native Primitives, Zero Bloat)
 
-| Concern                | Primitive                                                                                                                                                                                                                          |
-| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Queue & State**      | **GitHub Issues + Labels** (`feedback`, `scope`, `build`, `auto-ship` -> `working`, `needs-input`, `pr-open`) + injected `/__dockyard/feedback.js` widget                                                                          |
-| **Hosting & Previews** | **`docker` CLI** + generated **`Caddyfile`** (`caddy:2-alpine`) + **`cloudflared`** (zero open host ports, isolated per-app networks, hardened non-root containers)                                                                |
-| **Access & Secrets**   | **Cloudflare Access** (`Private` / `Email allow-list` / `Public`, verified with `jose`) + AES-256-GCM write-only env store                                                                                                         |
-| **Pentest**            | Isolated `--internal` Docker network + throwaway app copy + ephemeral scanner (`deploy/Dockerfile.scanner` with `nuclei`, `ffuf`, `nmap`, `curl`) + any **OpenAI-compatible LLM** (e.g. Qwen4 uncensored) -> 1-click GitHub Issues |
-| **Control Panel**      | Single **Bun + Hono + `bun:sqlite`** server + React/Tailwind HQ UI                                                                                                                                                                 |
+| Concern                | Native Primitive                                                                                                                                                                                          | Where It Runs                                                                                 |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| **Queue & State**      | **GitHub Issues + Labels** (`feedback`, `scope`, `build`, `auto-ship` -> `working`, `needs-input`, `pr-open`) + `/__dockyard/feedback.js`                                                                 | **GitHub** (source of truth) · **Dockyard** (writes issues, reads pulse)                      |
+| **Build & Verify**     | Coding agent worktrees + deterministic CI (`gitleaks`, lint/types/tests, `docker build`) + Playwright                                                                                                     | **Local dev box** (AI build + interactive QA) · **GitHub Actions CI** (clean-room merge gate) |
+| **Hosting & Previews** | **`docker` CLI** + generated **`Caddyfile`** (`caddy:2-alpine`) + **`cloudflared`**                                                                                                                       | **Dockyard Server** (zero open host ports, isolated per-app networks, non-root containers)    |
+| **Access & Secrets**   | **Cloudflare Access** (`Private` / `Email allow-list` / `Public`, verified with `jose`) + AES-256-GCM write-only env store                                                                                | **Dockyard Server + Cloudflare Edge**                                                         |
+| **Pentest**            | Isolated `--internal` Docker network + throwaway app copy + ephemeral scanner (`deploy/Dockerfile.scanner` with `nuclei`, `ffuf`, `nmap`, `curl`) + any **OpenAI-compatible LLM** (e.g. Qwen4 uncensored) | **Dockyard Server** -> files Issues in **GitHub**                                             |
+| **Control Panel**      | Single **Bun + Hono + `bun:sqlite`** server + React/Tailwind HQ UI                                                                                                                                        | **Dockyard Server** (`hq.<domain>`)                                                           |
 
 ## App Contract (`app.yaml`)
 
@@ -38,6 +50,20 @@ runtime:
 access:
   default: private # private | allowlist | public
 feedback: true # serves same-origin /__dockyard/feedback.js
+```
+
+## CLI
+
+```bash
+bun run build:cli
+./dist/dockyard init https://hq.yourdomain.dev <api-token>
+./dist/dockyard new my-app --app
+./dist/dockyard status
+./dist/dockyard deploy my-app
+./dist/dockyard preview my-app feat-branch
+./dist/dockyard pentest my-app
+./dist/dockyard logs my-app
+./dist/dockyard rollback my-app
 ```
 
 ## Development
