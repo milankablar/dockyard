@@ -270,9 +270,11 @@ describe("@dockyard/cli starter scaffolding", () => {
       expect(existsSync(join(outDir, "AGENTS.md"))).toBe(true);
       expect(existsSync(join(outDir, "docs/CRAFT.md"))).toBe(true);
       const ciYml = readFileSync(join(outDir, ".github/workflows/ci.yml"), "utf8");
-      expect(ciYml).toContain("reusable-gitleaks.yml@main");
-      expect(ciYml).toContain("reusable-guardrails.yml@main");
-      expect(ciYml).toContain("reusable-docker-smoke.yml@main");
+      expect(ciYml).toContain("reusable-gitleaks.yml@v1");
+      expect(ciYml).toContain("reusable-guardrails.yml@v1");
+      expect(ciYml).toContain("reusable-docker-smoke.yml@v1");
+      expect(ciYml).toContain("reusable-auto-merge.yml@v1");
+      expect(ciYml).not.toContain("@main");
 
       variant.check(outDir);
     });

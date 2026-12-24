@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { serializeAppYaml } from "@dockyard/core";
+import { buildStarterCiWorkflow, serializeAppYaml } from "@dockyard/core";
 import type { NewCommandOptions, StarterArchetype } from "./types.ts";
 
 const EMBEDDED_CRAFT_GUIDES: Record<"game" | "app" | "custom", string> = {
@@ -69,36 +69,7 @@ function writeProjectFile(rootDir: string, relPath: string, content: string): vo
 }
 
 function buildReusableCiWorkflow(slug: string, port: number): string {
-  return `name: CI
-
-on:
-  push:
-    branches: [main, draft]
-  pull_request:
-
-permissions:
-  contents: write
-  pull-requests: write
-
-jobs:
-  secret-scan:
-    uses: milankablar/dockyard/.github/workflows/reusable-gitleaks.yml@main
-
-  guardrails:
-    uses: milankablar/dockyard/.github/workflows/reusable-guardrails.yml@main
-
-  docker-smoke:
-    uses: milankablar/dockyard/.github/workflows/reusable-docker-smoke.yml@main
-    with:
-      app-slug: ${slug}
-      port: ${port}
-      healthcheck-path: /healthz
-
-  auto-merge:
-    if: github.event_name == 'pull_request'
-    needs: [secret-scan, guardrails, docker-smoke]
-    uses: milankablar/dockyard/.github/workflows/reusable-auto-merge.yml@main
-`;
+  return buildStarterCiWorkflow(slug, port);
 }
 
 function scaffoldWebStarter(targetDir: string, opts: NewCommandOptions): string[] {

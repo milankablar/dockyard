@@ -129,6 +129,42 @@ describe("RealGitHubAdapter & GitHubSyncEngine", () => {
       expect(cloneCall?.env.GIT_CONFIG_COUNT).toBe("1");
       expect(cloneCall?.env.GIT_CONFIG_KEY_0).toBe("http.https://github.com/.extraheader");
       expect(cloneCall?.env.GIT_CONFIG_VALUE_0).toContain("AUTHORIZATION: basic ");
+
+      // pushDirectoryToRepo initializes a clean temporary repo, never embeds token in CLI args,
+      // sets Dockyard author env, pushes HEAD:refs/heads/<branch>, and cleans up temp copy.
+      const starterDir = join(tmpDir, "starter-src");
+      mkdirSync(join(starterDir, ".github", "workflows"), { recursive: true });
+      writeFileSync(join(starterDir, "app.yaml"), "schema: 1\nname: demo\n", "utf8");
+      writeFileSync(join(starterDir, ".github", "workflows", "ci.yml"), "name: CI\n", "utf8");
+
+      const pushStartIdx = gitCalls.length;
+      const pushed = await github.pushDirectoryToRepo({
+        owner: "milan",
+        repo: "private-app",
+        branch: "main",
+        sourceDir: starterDir,
+        commitMessage: "init: scaffold Dockyard starter",
+      });
+      expect(pushed.commitSha).toBe("abcdef1234567890");
+      const pushCalls = gitCalls.slice(pushStartIdx);
+      expect(pushCalls.map((c) => c.args[0])).toEqual([
+        "init",
+        "add",
+        "commit",
+        "rev-parse",
+        "push",
+      ]);
+      const pushCmd = pushCalls[4];
+      expect(pushCmd?.args).toEqual([
+        "push",
+        "https://github.com/milan/private-app.git",
+        "HEAD:refs/heads/main",
+      ]);
+      expect(pushCmd?.args.join(" ")).not.toContain("inst_token_2");
+      expect(pushCmd?.env.GIT_AUTHOR_NAME).toBe("Dockyard");
+      expect(pushCmd?.env.GIT_AUTHOR_EMAIL).toBe("dockyard@users.noreply.github.com");
+      expect(pushCmd?.env.GIT_CONFIG_KEY_0).toBe("http.https://github.com/.extraheader");
+      expect(pushCmd?.env.GIT_CONFIG_VALUE_0).toContain("AUTHORIZATION: basic ");
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

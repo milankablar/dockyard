@@ -288,17 +288,6 @@ export function createAppsRoutes(ctx: ServerContext) {
         let repoName = body.repoName ?? body.slug;
         const defaultBranch = body.defaultBranch ?? "main";
 
-        if (body.createGitHubRepo && deps.github) {
-          const createdRepo = await deps.github.createRepo({
-            name: repoName,
-            isPrivate: true,
-            autoInit: true,
-          });
-          repoOwner = createdRepo.owner;
-          repoName = createdRepo.name;
-          await deps.github.ensureBranchProtection(repoOwner, repoName, defaultBranch);
-        }
-
         const workspaceDir = join(workspacesDir, body.slug);
         createStarterWorkspace(workspaceDir, body.slug, body.db, {
           templateId: body.templateId,
@@ -307,6 +296,26 @@ export function createAppsRoutes(ctx: ServerContext) {
           startersDir: deps.startersDir,
           guidesDir: deps.guidesDir,
         });
+
+        let pushedCommitSha: string | null = null;
+        if (body.createGitHubRepo && deps.github) {
+          const createdRepo = await deps.github.createRepo({
+            name: repoName,
+            isPrivate: true,
+            autoInit: false,
+          });
+          repoOwner = createdRepo.owner;
+          repoName = createdRepo.name;
+          const pushed = await deps.github.pushDirectoryToRepo({
+            owner: repoOwner,
+            repo: repoName,
+            branch: defaultBranch,
+            sourceDir: workspaceDir,
+            commitMessage: "init: scaffold Dockyard starter",
+          });
+          pushedCommitSha = pushed.commitSha;
+          await deps.github.ensureBranchProtection(repoOwner, repoName, defaultBranch);
+        }
 
         const starterYaml = parseAppYaml(readFileSync(join(workspaceDir, "app.yaml"), "utf8"));
         const initialVisibility = body.visibility ?? "private";
@@ -343,7 +352,7 @@ export function createAppsRoutes(ctx: ServerContext) {
         if (body.deployNow) {
           deployResult = await deps.deployEngine.deployProd({
             slug: body.slug,
-            commitSha: `init${randomBytes(6).toString("hex")}`,
+            commitSha: pushedCommitSha || `init${randomBytes(6).toString("hex")}`,
             contextDir: workspaceDir,
             verifiedPrMerge: true,
             ciChecksPassed: true,

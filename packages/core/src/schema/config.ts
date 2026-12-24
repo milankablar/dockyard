@@ -90,7 +90,7 @@ export const R2ConfigSchema = z.object({
 });
 export type R2Config = z.infer<typeof R2ConfigSchema>;
 
-export const DEFAULT_PENTEST_KALI_IMAGE = "kalilinux/kali-rolling";
+export const DEFAULT_PENTEST_KALI_IMAGE = "ghcr.io/milankablar/dockyard-scanner:latest";
 
 export const PentestLlmConfigSchema = z.object({
   enabled: z.boolean().default(false),

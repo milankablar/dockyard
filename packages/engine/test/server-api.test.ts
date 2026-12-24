@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -2166,6 +2166,207 @@ describe("Typed Hono RPC Server API", () => {
       expect(createdGitHubIssues[2]?.labels).toEqual(["coding-agent"]);
 
       void feedbackItems;
+      dbHandle.close();
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("HQ New from Starter creates empty GitHub repo (autoInit: false), pushes full starter + @v1 CI workflow BEFORE branch protection, and deploys exact pushed SHA", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "dockyard-starter-push-"));
+    try {
+      const dbHandle = openDatabase(join(tempRoot, "factory.db"));
+      const vault = new AgeVault({
+        vaultPath: join(tempRoot, "data", "secrets.enc"),
+        masterKeyPath: join(tempRoot, "keys", "master.key"),
+      });
+      await vault.ensureInitialized();
+
+      const clock = new FakeClock("2026-12-24T06:00:00.000Z");
+      const docker = new FakeDockerAdapter();
+      const caddy = new FakeCaddyAdapter();
+      const dataDir = join(tempRoot, "data");
+      const keysDir = join(tempRoot, "keys");
+      const workspacesDir = join(tempRoot, "workspaces");
+
+      await setSettingJson(
+        dbHandle.db,
+        SETTINGS_SYSTEM_CONFIG,
+        {
+          mode: "local",
+          domain: "localhost",
+          ownerEmail: "owner@example.com",
+        },
+        clock.nowIso(),
+      );
+      await setSettingJson(
+        dbHandle.db,
+        SETTINGS_SETUP_STATE,
+        {
+          setupComplete: true,
+          modeSelected: true,
+          recoveryKeyConfirmed: true,
+          githubConfigured: true,
+          cloudflareConfigured: false,
+          preflightPassed: true,
+          completedAt: clock.nowIso(),
+        },
+        clock.nowIso(),
+      );
+
+      const timeline: string[] = [];
+      const createRepoPayloads: Array<Record<string, unknown>> = [];
+      const pushedFilesSnapshot: Record<string, string> = {};
+      const realPushedSha = "1234567890abcdef1234567890abcdef12345678";
+
+      const fakeFetch = (async (url: string | URL, init?: RequestInit) => {
+        const u = String(url);
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (u.endsWith("/user/repos") && method === "POST") {
+          timeline.push("createRepo");
+          createRepoPayloads.push(
+            JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+          );
+          return Response.json(
+            {
+              name: "arcade-starter",
+              owner: { login: "milan" },
+              default_branch: "main",
+              private: true,
+              clone_url: "https://github.com/milan/arcade-starter.git",
+            },
+            { status: 201 },
+          );
+        }
+        if (
+          u.endsWith("/repos/milan/arcade-starter/branches/main/protection") &&
+          method === "PUT"
+        ) {
+          timeline.push("ensureBranchProtection");
+          return Response.json({ ok: true }, { status: 200 });
+        }
+        return Response.json({}, { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const fakeToken = ["tok", "test", "never", "persisted"].join("_");
+      const github = new RealGitHubAdapter({
+        personalAccessToken: fakeToken,
+        fetchFn: fakeFetch,
+        clock,
+        gitRunner: {
+          async run(args, opts) {
+            if (args[0] === "init") {
+              timeline.push("git:init");
+              if (opts.cwd) {
+                for (const rel of [
+                  "app.yaml",
+                  "Dockerfile",
+                  ".github/workflows/ci.yml",
+                  "index.html",
+                ]) {
+                  const full = join(opts.cwd, rel);
+                  if (existsSync(full)) {
+                    pushedFilesSnapshot[rel] = readFileSync(full, "utf8");
+                  }
+                }
+              }
+            } else if (args[0] === "rev-parse") {
+              return { exitCode: 0, stdout: `${realPushedSha}\n`, stderr: "" };
+            } else if (args[0] === "push") {
+              timeline.push("git:push");
+              expect(args).toEqual([
+                "push",
+                "https://github.com/milan/arcade-starter.git",
+                "HEAD:refs/heads/main",
+              ]);
+              expect(args.join(" ")).not.toContain(fakeToken);
+              expect(opts.env.GIT_CONFIG_KEY_0).toBe("http.https://github.com/.extraheader");
+            }
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
+        },
+      });
+
+      const deployEngine = new DeployEngine({
+        db: dbHandle.db,
+        vault,
+        docker,
+        caddy,
+        clock,
+        config: {
+          mode: "local",
+          domain: "localhost",
+          dataDir,
+          dataMountMode: "bind",
+          healthcheckFetcher: async () => new Response("ok", { status: 200 }),
+        },
+      });
+
+      const { app } = createDockyardServer({
+        db: dbHandle.db,
+        vault,
+        docker,
+        caddy,
+        deployEngine,
+        github,
+        clock,
+        dataDir,
+        keysDir,
+        workspacesDir,
+        startersDir: join(process.cwd(), "starters"),
+        guidesDir: join(process.cwd(), "guides"),
+      });
+
+      const res = await app.request("/api/apps", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source: "starter",
+          slug: "arcade-starter",
+          templateId: "web",
+          archetype: "game",
+          db: "none",
+          createGitHubRepo: true,
+          deployNow: true,
+        }),
+      });
+      expect(res.status).toBe(201);
+      const body = (await res.json()) as {
+        ok: boolean;
+        app: { slug: string; repoOwner: string; repoName: string; liveSha: string | null };
+        deployResult: { ok: boolean; status: string } | null;
+      };
+      expect(body.ok).toBe(true);
+      expect(body.app.repoOwner).toBe("milan");
+      expect(body.app.repoName).toBe("arcade-starter");
+      expect(body.deployResult?.ok).toBe(true);
+      expect(body.app.liveSha).toBe(realPushedSha);
+
+      // 1. createRepo MUST use auto_init: false
+      expect(createRepoPayloads).toHaveLength(1);
+      expect(createRepoPayloads[0]?.auto_init).toBe(false);
+
+      // 2. Strict ordering: createRepo -> pushDirectoryToRepo -> ensureBranchProtection
+      expect(timeline).toEqual(["createRepo", "git:init", "git:push", "ensureBranchProtection"]);
+
+      // 3. Pushed workspace contains full starter + app.yaml (feedback: true) + @v1 CI workflow
+      expect(pushedFilesSnapshot["app.yaml"]).toBeDefined();
+      expect(pushedFilesSnapshot["app.yaml"]).toContain("feedback: true");
+      expect(pushedFilesSnapshot.Dockerfile).toBeDefined();
+      expect(pushedFilesSnapshot["index.html"]).toContain('data-mode="manual"');
+      const ciYml = pushedFilesSnapshot[".github/workflows/ci.yml"] ?? "";
+      expect(ciYml).toContain("reusable-gitleaks.yml@v1");
+      expect(ciYml).toContain("reusable-guardrails.yml@v1");
+      expect(ciYml).toContain("reusable-docker-smoke.yml@v1");
+      expect(ciYml).toContain("reusable-auto-merge.yml@v1");
+      expect(ciYml).toContain("app-slug: arcade-starter");
+      expect(ciYml).toContain("port: 8080");
+      expect(ciYml).not.toContain("@main");
+
+      // 4. Live deployed image build received the exact pushed commit SHA
+      expect(docker.buildCalls[0]?.sourceCommit).toBe(realPushedSha);
+      expect(existsSync(join(workspacesDir, "arcade-starter", ".git"))).toBe(false);
+
       dbHandle.close();
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });

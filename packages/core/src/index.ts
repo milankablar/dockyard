@@ -7,6 +7,7 @@ export * from "./generators/caddy-config.ts";
 export * from "./generators/cloudflare-plan.ts";
 export * from "./generators/error-cards.ts";
 export * from "./generators/gate-evaluator.ts";
+export * from "./generators/starter-ci.ts";
 export * from "./pentest/types.ts";
 export * from "./schema/app-yaml.ts";
 export * from "./schema/config.ts";

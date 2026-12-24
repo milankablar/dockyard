@@ -115,6 +115,13 @@ export interface GitHubAdapter {
     labels?: string[];
   }): Promise<{ number: number; url: string }>;
   ensureBranchProtection(owner: string, repo: string, branch: string): Promise<void>;
+  pushDirectoryToRepo(options: {
+    owner: string;
+    repo: string;
+    branch: string;
+    sourceDir: string;
+    commitMessage?: string;
+  }): Promise<{ commitSha: string }>;
   verifyWebhookSignature(
     payload: string,
     signatureHeader: string,

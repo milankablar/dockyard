@@ -28,6 +28,8 @@ import {
 } from "../lib/api.ts";
 import { formatBytes, formatRelativeTime } from "../lib/format.ts";
 
+const DEFAULT_SCANNER_IMAGE = "ghcr.io/milankablar/dockyard-scanner:latest";
+
 export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promise<void> }) {
   const [settingsData, setSettingsData] = useState<SystemSettingsResponse | null>(null);
   const [doctor, setDoctor] = useState<DoctorResponse | null>(null);
@@ -47,7 +49,7 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
   const [llmEnabled, setLlmEnabled] = useState(false);
   const [llmBaseUrl, setLlmBaseUrl] = useState("");
   const [llmModel, setLlmModel] = useState("");
-  const [llmKaliImage, setLlmKaliImage] = useState("kalilinux/kali-rolling");
+  const [llmKaliImage, setLlmKaliImage] = useState(DEFAULT_SCANNER_IMAGE);
   const [llmApiKey, setLlmApiKey] = useState("");
 
   // Section 3: Operations (Backups, Alerts, Extension Token, Upgrade)
@@ -95,7 +97,7 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
       setLlmEnabled(cfg.pentestLlmConfig.enabled);
       setLlmBaseUrl(cfg.pentestLlmConfig.baseUrl ?? "");
       setLlmModel(cfg.pentestLlmConfig.model ?? "");
-      setLlmKaliImage(cfg.pentestLlmConfig.kaliImage ?? "kalilinux/kali-rolling");
+      setLlmKaliImage(cfg.pentestLlmConfig.kaliImage ?? DEFAULT_SCANNER_IMAGE);
 
       setBackupEnabled(cfg.backupConfig.enabled);
       setBackupProvider(cfg.backupConfig.provider);
@@ -143,7 +145,7 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
           enabled: llmEnabled,
           baseUrl: llmBaseUrl.trim() || undefined,
           model: llmModel.trim() || undefined,
-          kaliImage: llmKaliImage.trim() || "kalilinux/kali-rolling",
+          kaliImage: llmKaliImage.trim() || DEFAULT_SCANNER_IMAGE,
         },
         backupConfig: {
           enabled: backupEnabled,
@@ -477,9 +479,11 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
             </Badge>
           </div>
           <p className="text-xs text-slate-400">
-            Built-in deterministic checks always run. Optionally attach an ephemeral Kali container
-            driven by any OpenAI-compatible LLM (Ollama, vLLM, OpenAI, OpenRouter) against isolated
-            zero-egress staging containers.
+            Built-in deterministic checks always run. Optionally attach an ephemeral offline scanner
+            container (default{" "}
+            <span className="font-mono text-slate-300">{DEFAULT_SCANNER_IMAGE}</span>) driven by any
+            OpenAI-compatible LLM (Ollama, vLLM, OpenAI, OpenRouter) against isolated zero-egress
+            staging containers.
           </p>
 
           <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
@@ -534,7 +538,7 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
               </label>
               <Input
                 id="llm-kali-image"
-                placeholder="kalilinux/kali-rolling"
+                placeholder={DEFAULT_SCANNER_IMAGE}
                 value={llmKaliImage}
                 onChange={(e) => setLlmKaliImage(e.target.value)}
                 className="font-mono text-xs"
