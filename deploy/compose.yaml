@@ -7,44 +7,45 @@ services:
       - /bin/sh
       - -ec
       - |
-        mkdir -p /run/caddy /var/log/caddy
+        mkdir -p /run/caddy
         rm -f /run/caddy/admin.sock
-        cat <<'EOF' > /tmp/bootstrap.json
-        {"admin":{"listen":"unix//run/caddy/admin.sock"},"apps":{"http":{"servers":{"bootstrap":{"listen":[":8080"],"automatic_https":{"disable":true},"routes":[{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"dockyard:3000"}]}]}]}}}}}
+        cat <<'EOF' > /tmp/Caddyfile
+        {
+          auto_https off
+          admin unix//run/caddy/admin.sock
+        }
+        :8080 {
+          reverse_proxy dockyard:3000
+        }
         EOF
-        exec caddy run --config /tmp/bootstrap.json
+        exec caddy run --config /tmp/Caddyfile --adapter caddyfile
     ports:
       - "127.0.0.1:${DOCKYARD_HTTP_PORT:-8080}:8080"
     volumes:
       - caddy_admin:/run/caddy
-      - caddy_logs:/var/log/caddy
-      - caddy_config:/config
     networks:
       - dockyard_control
 
   dockyard:
     image: ${DOCKYARD_IMAGE:-ghcr.io/milankablar/dockyard:latest}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
     container_name: ${DOCKYARD_CONTAINER:-dockyard}
     restart: unless-stopped
     depends_on:
       - caddy
     environment:
       PORT: "3000"
-      DOCKYARD_CONTAINER: "${DOCKYARD_CONTAINER:-dockyard}"
       DOCKYARD_CADDY_CONTAINER: "${DOCKYARD_CADDY_CONTAINER:-dockyard-caddy}"
-      DOCKYARD_HTTP_PORT: "${DOCKYARD_HTTP_PORT:-8080}"
-      DOCKYARD_QUICK_TUNNEL: "${DOCKYARD_QUICK_TUNNEL:-true}"
-      DOCKYARD_DATA_MOUNT_MODE: "${DOCKYARD_DATA_MOUNT_MODE:-volume}"
-      DOCKYARD_DATA_VOLUME: "${DOCKYARD_DATA_VOLUME:-}"
-      DOCKYARD_CADDY_ADMIN_SOCKET: "unix//run/caddy/admin.sock"
-      DOCKYARD_CADDY_ACCESS_LOG: "/var/log/caddy/access.log"
       DOCKYARD_UPSTREAM: "dockyard:3000"
+      DOCKYARD_CONTROL_NETWORK: "${DOCKYARD_CONTROL_NETWORK:-dockyard_control}"
+      DOCKYARD_CADDY_ADMIN_SOCKET: "/run/caddy/admin.sock"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - dockyard_data:/data
       - dockyard_keys:/keys
       - caddy_admin:/run/caddy
-      - caddy_logs:/var/log/caddy:ro
     networks:
       - dockyard_control
 
@@ -54,12 +55,9 @@ volumes:
   dockyard_keys:
     name: ${DOCKYARD_VOLUME_PREFIX:-dockyard}_keys
   caddy_admin:
-    name: ${DOCKYARD_CADDY_VOLUME_PREFIX:-caddy}_admin
-  caddy_logs:
-    name: ${DOCKYARD_CADDY_VOLUME_PREFIX:-caddy}_logs
-  caddy_config:
-    name: ${DOCKYARD_CADDY_VOLUME_PREFIX:-caddy}_config
+    name: ${DOCKYARD_VOLUME_PREFIX:-dockyard}_caddy_admin
 
 networks:
   dockyard_control:
+    name: ${DOCKYARD_CONTROL_NETWORK:-dockyard_control}
     driver: bridge

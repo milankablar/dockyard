@@ -1,62 +1,19 @@
-# AGENTS.md — Contributor Guide for AI Agents
+# AGENTS.md — Dockyard v2 Contributor Guide
 
-This document defines the architecture boundaries, coding conventions, and safety rules for AI agents and human contributors working on **Dockyard**.
+Dockyard v2 is intentionally small (~2,500–3,000 LOC, single Bun package). **Do not re-introduce monorepo bloat or hand-rolled primitives.**
 
-## Workspace Structure
+## Layout
 
-```text
-dockyard/
-├── docs/                  # Architecture, app.yaml spec, security model
-├── packages/
-│   ├── core/              # @dockyard/core — 100% pure logic, zero Docker/network I/O
-│   ├── engine/            # @dockyard/engine — Docker, Caddy, GitHub, Cloudflare, Restic, Pentest runtime
-│   ├── hq/                # @dockyard/hq — Web UI, API, webhooks, forward-auth, wake proxy
-│   └── cli/               # @dockyard/cli — dockyard / dockyard.exe CLI
-├── biome.json             # Formatter & linter config
-├── tsconfig.base.json     # Strict TypeScript baseline
-└── package.json           # Bun workspace root
-```
+- `src/types.ts`, `src/db.ts`, `src/secrets.ts`, `src/app-yaml.ts`, `src/auth.ts` — schemas, `bun:sqlite`, AES-256-GCM secrets, `jose` CF Access JWT auth
+- `src/docker.ts`, `src/caddy.ts`, `src/cloudflare.ts`, `src/github.ts` — thin wrappers over `docker` CLI, Caddyfile Admin API, Cloudflare REST, and `octokit`
+- `src/deploy.ts`, `src/pentest.ts`, `src/feedback.ts`, `src/server.ts`, `src/index.ts`, `src/cli.ts` — deploy/preview engine, isolated Kali+OpenAI pentester, feedback widget, Hono API, CLI
+- `web/` — single-bundle React 19 + Tailwind CSS v4 HQ UI
+- `deploy/` — `Dockerfile`, `Dockerfile.scanner`, `compose.yaml`, `install.sh`
+- `starters/` — minimal `web/` and `app/` starters
 
-## Strict Naming & Conventions
+## Guardrails
 
-Always use **Dockyard** naming consistently:
-
-- Packages: `@dockyard/core`, `@dockyard/engine`, `@dockyard/hq`, `@dockyard/cli`
-- Containers: `dockyard`, `dockyard-caddy`, `dockyard-cloudflared`, `dockyard-<slug>-<sha>`, `dockyard-preview-<slug>-<ref>`
-- Volumes: `dockyard_data`, `dockyard_keys`, `caddy_admin`, `caddy_logs`, `caddy_config`
-- Forward-auth identity headers: `X-Dockyard-User-Email`, `X-Dockyard-User-Role`
-- Environment variables: `DOCKYARD_*`
-- App contract file: `app.yaml` (`schema: 1`)
-
-## Package Purity & Single-Owner Boundaries
-
-1. **`@dockyard/core` must stay pure:**
-   - No Docker daemon calls, no outbound HTTP/network requests, no shell spawns.
-   - All external dependencies are expressed via TypeScript interfaces in `packages/core/src/adapters/interfaces.ts`.
-   - Everything in `@dockyard/core` must be deterministic and testable in milliseconds using in-memory fakes or temporary directories.
-2. **Single-owner resource boundaries:**
-   - Only the Caddy reconciler writes to Caddy Admin (`unix//run/caddy/admin.sock`).
-   - Only the Cloudflare reconciler touches Dockyard-managed DNS/Tunnel/Access resources — never delete or mutate unmanaged resources (such as R2 buckets/records like `ship-assets`).
-   - Only the `AgeVault` reads or writes `secrets.enc`, and its public listing API is strictly **write-only** (keys + timestamps + fingerprints, never plaintext secret values).
-
-## Coding Standards
-
-- TypeScript strict mode (`strict: true`, `noUncheckedIndexedAccess: true`, `verbatimModuleSyntax: true`).
-- Zero `any` (`suspicious/noExplicitAny: error`) and zero non-null assertions (`style/noNonNullAssertion: error`).
-- Use explicit `import type` for type-only imports.
-- Prefer pure functions, discriminated unions, and Zod validation at every trust boundary.
-- Keep `bun run verify` fast and green before every commit.
-
-## Security & Secret Hygiene
-
-- **Never** commit secrets, tokens, private keys, `.env` files, `master.key`, or `*.enc` files.
-- **Never** log plaintext secret values, decrypted vault payloads, or raw authorization headers.
-- **Never** bypass Git hooks (`--no-verify` is strictly forbidden).
-- **Never** weaken fail-closed defaults in JWT verification, forward-auth, or deployment gates.
-
-## Verification & PR Workflow
-
-1. Create a feature branch from `main` (never push directly to `main`).
-2. Run `bun run verify` (`biome check .` + `tsc --noEmit` + `bun test`) and ensure 0 errors.
-3. Run `gitleaks detect --source . --verbose` to confirm zero secret findings.
-4. Open a Pull Request via `gh pr create`, wait for GitHub Actions CI (`secret-scan` + `verify`) to pass, and merge cleanly.
+- Strict TypeScript (`noExplicitAny`, `noNonNullAssertion`, `useImportType`). Keep `bun run verify` green.
+- Never return plaintext secrets from APIs or write them to logs.
+- Never weaken fail-closed Cloudflare Access JWT checks, webhook HMAC verification, or `--internal` zero-egress pentest isolation.
+- Never push directly to `main` or pass `--no-verify`. Verify `gitleaks` is clean before opening a PR.

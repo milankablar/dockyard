@@ -9,6 +9,9 @@ build/
 
 # Test & coverage
 coverage/
+e2e-artifacts/
+data/
+keys/
 
 # Environment & secrets (never commit!)
 .env
