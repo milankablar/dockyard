@@ -1,5 +1,6 @@
 schema: 1
 name: my-web-app
+feedback: true
 runtime:
   port: 8080
   healthcheck: /healthz

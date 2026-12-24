@@ -42,6 +42,7 @@ import {
   SETTINGS_CF_ACCESS_AUD_BY_HOST,
   setSettingJson,
 } from "./auth.ts";
+import type { PublicFeedbackRateLimiter } from "./routes/feedback.ts";
 
 export interface DockyardServerDeps {
   db: DockyardDb;
@@ -72,6 +73,8 @@ export interface DockyardServerDeps {
   version?: string;
   commitSha?: string;
   jwksOverride?: JwksDocument;
+  publicFeedbackRateLimiter?: PublicFeedbackRateLimiter;
+  publicFeedbackMaxOpenPerApp?: number;
   wakeFetcher?: (url: string, init?: RequestInit) => Promise<Response>;
   uploadImageFn?: (
     buffer: Buffer,
@@ -240,6 +243,7 @@ export function createStarterWorkspace(
     const stampedYaml = serializeAppYaml({
       schema: 1,
       name: slug,
+      feedback: existingYaml?.feedback ?? true,
       runtime: {
         port: existingYaml?.runtime.port ?? defaultPort,
         healthcheck: existingYaml?.runtime.healthcheck ?? "/healthz",
@@ -259,6 +263,20 @@ export function createStarterWorkspace(
     });
     writeFileSync(appYamlPath, stampedYaml, "utf8");
 
+    if (archetype === "game") {
+      const indexHtmlPath = join(workspaceDir, "index.html");
+      if (existsSync(indexHtmlPath)) {
+        const html = readFileSync(indexHtmlPath, "utf8");
+        const updatedHtml = html.replace(
+          '<script src="/__dockyard/feedback.js" defer></script>',
+          '<script src="/__dockyard/feedback.js" data-mode="manual" defer></script>',
+        );
+        if (updatedHtml !== html) {
+          writeFileSync(indexHtmlPath, updatedHtml, "utf8");
+        }
+      }
+    }
+
     if (guidesRoot && existsSync(guidesRoot)) {
       const guideFilename =
         archetype === "game" ? "game.md" : archetype === "custom" ? "custom.md" : "app.md";
@@ -274,6 +292,7 @@ export function createStarterWorkspace(
   const appYaml = serializeAppYaml({
     schema: 1,
     name: slug,
+    feedback: true,
     runtime: {
       port: 3000,
       healthcheck: "/healthz",

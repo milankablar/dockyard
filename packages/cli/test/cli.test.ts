@@ -159,6 +159,9 @@ describe("@dockyard/cli starter scaffolding", () => {
         expect(existsSync(join(dir, "Caddyfile"))).toBe(true);
         expect(existsSync(join(dir, "src/main.ts"))).toBe(true);
         expect(readFileSync(join(dir, "Dockerfile"), "utf8")).toContain("caddy:2-alpine");
+        expect(readFileSync(join(dir, "index.html"), "utf8")).toContain(
+          '<script src="/__dockyard/feedback.js" defer></script>',
+        );
       },
     },
     {
@@ -184,7 +187,12 @@ describe("@dockyard/cli starter scaffolding", () => {
       expectedPort: 8080,
       check: (dir) => {
         expect(readFileSync(join(dir, "vite.config.ts"), "utf8")).toContain("viteSingleFile");
-        expect(readFileSync(join(dir, "docs/CRAFT.md"), "utf8")).toContain("Browser Game");
+        const craft = readFileSync(join(dir, "docs/CRAFT.md"), "utf8");
+        expect(craft).toContain("Browser Game");
+        expect(craft).toContain("window.dockyardFeedback?.open()");
+        expect(readFileSync(join(dir, "index.html"), "utf8")).toContain(
+          '<script src="/__dockyard/feedback.js" data-mode="manual" defer></script>',
+        );
       },
     },
     {
@@ -204,6 +212,9 @@ describe("@dockyard/cli starter scaffolding", () => {
         expect(pkg.devDependencies.react).toBeDefined();
         expect(readFileSync(join(dir, "src/server/index.ts"), "utf8")).toContain(
           "x-dockyard-user-email",
+        );
+        expect(readFileSync(join(dir, "index.html"), "utf8")).toContain(
+          '<script src="/__dockyard/feedback.js" defer></script>',
         );
       },
     },
@@ -249,6 +260,7 @@ describe("@dockyard/cli starter scaffolding", () => {
 
       const parsed = parseAppYaml(readFileSync(join(outDir, "app.yaml"), "utf8"));
       expect(parsed.schema).toBe(1);
+      expect(parsed.feedback).toBe(true);
       expect(parsed.runtime.port).toBe(variant.expectedPort);
       expect(parsed.runtime.healthcheck).toBe("/healthz");
       expect(parsed.runtime.db).toBe(variant.expectedDb);

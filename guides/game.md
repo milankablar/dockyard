@@ -37,6 +37,11 @@ Build fast, tactile browser games that ship in seconds on **Dockyard**.
 - Read player identity directly from Dockyard's trusted `X-Dockyard-User-Email` and `X-Dockyard-User-Role` headers — never build custom login screens.
 - Store high scores and save state in `/data/app.db` (SQLite WAL mode with `busy_timeout = 5000`); Dockyard backs up `/data` automatically before every deploy.
 
+## Built-In Feedback Widget
+
+- New games enable `feedback: true` in `app.yaml` and include `<script src="/__dockyard/feedback.js" data-mode="manual" defer></script>` so no floating pill obscures the canvas.
+- Call `window.dockyardFeedback?.open()` from your pause menu, settings screen, or footer button to let players send feedback straight to Dockyard HQ.
+
 ## Verification Checklist Before Shipping
 
 1. `bun run lint && bun run typecheck && bun run build` pass with zero errors.

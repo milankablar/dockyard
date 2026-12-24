@@ -3,6 +3,7 @@ import type { DockyardMode } from "../schema/config.ts";
 
 export const DOCKYARD_USER_EMAIL_HEADER = "X-Dockyard-User-Email";
 export const DOCKYARD_USER_ROLE_HEADER = "X-Dockyard-User-Role";
+export const DOCKYARD_APP_HOST_HEADER = "X-Dockyard-App-Host";
 
 export interface CaddyAppRouteInput {
   slug: string;
@@ -10,6 +11,7 @@ export interface CaddyAppRouteInput {
   port: number;
   customDomain?: string | null;
   access: AppAccessSpec;
+  feedbackEnabled?: boolean;
 }
 
 export interface CaddyPreviewRouteInput {
@@ -225,6 +227,23 @@ function buildHqRoute(domain: string, dockyardUpstream: string): CaddyRoute {
   };
 }
 
+function buildPublicFeedbackProxyHandler(dockyardUpstream: string): Record<string, unknown> {
+  return {
+    handler: "reverse_proxy",
+    upstreams: [{ dial: dockyardUpstream }],
+    flush_interval: -1,
+    headers: {
+      request: {
+        set: {
+          [DOCKYARD_APP_HOST_HEADER]: ["{http.request.host}"],
+          "X-Forwarded-Proto": ["{http.request.scheme}"],
+          "X-Forwarded-Host": ["{http.request.host}"],
+        },
+      },
+    },
+  };
+}
+
 function buildAppRoute(
   app: CaddyAppRouteInput,
   domain: string,
@@ -237,6 +256,38 @@ function buildAppRoute(
 
   const proxyHandler = buildAppReverseProxyHandler(app.upstreamHost, app.port);
   const subroutes: CaddyRoute[] = [];
+
+  // 0. Opt-in exact-path same-origin feedback widget & intake routes (NEVER wildcard /__dockyard/*)
+  if (app.feedbackEnabled === true) {
+    const feedbackProxy = buildPublicFeedbackProxyHandler(dockyardUpstream);
+    const requiresAuth = app.access.default !== "public";
+
+    subroutes.push({
+      match: [{ path: ["/__dockyard/feedback.js"] }],
+      handle: [
+        ...(requiresAuth ? [buildForwardAuthHandler(dockyardUpstream)] : []),
+        {
+          handler: "rewrite",
+          uri: "/public/feedback.js",
+        },
+        feedbackProxy,
+      ],
+      terminal: true,
+    });
+
+    subroutes.push({
+      match: [{ path: ["/__dockyard/feedback"] }],
+      handle: [
+        ...(requiresAuth ? [buildForwardAuthHandler(dockyardUpstream)] : []),
+        {
+          handler: "rewrite",
+          uri: "/public/feedback",
+        },
+        feedbackProxy,
+      ],
+      terminal: true,
+    });
+  }
 
   // 1. Protected paths always require forward_auth (takes precedence over public_paths).
   if (app.access.protected_paths.length > 0) {
