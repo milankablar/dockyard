@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { AppRecord, DeployRecord, SystemConfig } from "./types.ts";
 
 export interface CaddySyncInput {
@@ -7,10 +8,32 @@ export interface CaddySyncInput {
   dockyardUpstream: string;
 }
 
+export function formatPreviewLabel(slug: string, ref: string): string {
+  const clean = ref
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const base = clean || "preview";
+  // DNS labels are max 63 chars; reserve room for "--<slug>" (slug max 40 chars -> >= 21 chars for ref).
+  const maxRefLen = Math.max(8, 63 - 2 - slug.length);
+  if (base.length <= maxRefLen) {
+    return `${base}--${slug}`;
+  }
+  const hash = crypto.createHash("sha256").update(ref).digest("hex").slice(0, 6);
+  const trimmed = base.slice(0, Math.max(1, maxRefLen - 7)).replace(/-+$/, "") || "p";
+  return `${trimmed}-${hash}--${slug}`;
+}
+
+export function formatPreviewHost(slug: string, ref: string, domain: string): string {
+  return `${formatPreviewLabel(slug, ref)}.${domain}`;
+}
+
 export function buildCaddyfile(input: CaddySyncInput): string {
   const { config, apps, previews, dockyardUpstream } = input;
   const domain = config.domain || "localhost";
   const hqHost = `hq.${domain}`;
+  const seenHosts = new Set<string>([hqHost, "localhost", "127.0.0.1"]);
 
   const blocks: string[] = [
     `{
@@ -27,9 +50,12 @@ export function buildCaddyfile(input: CaddySyncInput): string {
 
   for (const app of apps) {
     if (!app.activeContainer || app.status !== "running") continue;
+    const host = `${app.slug}.${domain}`;
+    if (seenHosts.has(host)) continue;
+    seenHosts.add(host);
     blocks.push(
       renderAppBlock({
-        host: `${app.slug}.${domain}`,
+        host,
         upstream: `${app.activeContainer}:${app.port}`,
         dockyardUpstream,
         isPublic: app.accessMode === "public",
@@ -43,10 +69,12 @@ export function buildCaddyfile(input: CaddySyncInput): string {
     if (!preview.containerName || preview.status !== "running") continue;
     const app = apps.find((a) => a.slug === preview.slug);
     if (!app) continue;
-    const safeRef = preview.ref.replace(/[^a-z0-9-]/gi, "-").toLowerCase();
+    const host = formatPreviewHost(app.slug, preview.ref, domain);
+    if (seenHosts.has(host)) continue;
+    seenHosts.add(host);
     blocks.push(
       renderAppBlock({
-        host: `${safeRef}--${app.slug}.${domain}`,
+        host,
         upstream: `${preview.containerName}:${app.port}`,
         dockyardUpstream,
         isPublic: false,
@@ -68,11 +96,21 @@ function renderAppBlock(opts: {
   slug: string;
 }): string {
   const robotsHeader = opts.isPublic ? "" : `\n    X-Robots-Tag "noindex, nofollow"`;
+  const identityHeaders = opts.isPublic
+    ? `      header_up -X-Dockyard-User-Email
+      header_up -X-Dockyard-User-Role
+      header_up -Cf-Access-Authenticated-User-Email`
+    : `      header_up -X-Dockyard-User-Email
+      header_up -X-Dockyard-User-Role
+      header_up X-Dockyard-User-Email {http.request.header.Cf-Access-Authenticated-User-Email}`;
+  const feedbackStrip = opts.isPublic
+    ? `\n      header_up -Cf-Access-Authenticated-User-Email`
+    : "";
   const feedbackRoute = opts.feedbackEnabled
     ? `
   handle /__dockyard/* {
     reverse_proxy ${opts.dockyardUpstream} {
-      header_up X-Dockyard-App-Slug ${opts.slug}
+      header_up X-Dockyard-App-Slug ${opts.slug}${feedbackStrip}
     }
   }`
     : "";
@@ -88,9 +126,7 @@ function renderAppBlock(opts: {
     reverse_proxy ${opts.upstream} {
       lb_try_duration 5s
       lb_try_interval 250ms
-      header_up -X-Dockyard-User-Email
-      header_up -X-Dockyard-User-Role
-      header_up X-Dockyard-User-Email {http.request.header.Cf-Access-Authenticated-User-Email}
+${identityHeaders}
     }
   }
 }`;

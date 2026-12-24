@@ -2,11 +2,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { Hono } from "hono";
 import { z } from "zod";
-import { requireAuth } from "./auth.ts";
+import { extractCfAccessJwt, requireAuth, verifyCfAccessJwt } from "./auth.ts";
 import type { CaddyClient } from "./caddy.ts";
 import type { CloudflareClient } from "./cloudflare.ts";
 import type { Store } from "./db.ts";
-import { type DeployContext, deployApp, syncCaddy, syncCloudflareAccessForApp } from "./deploy.ts";
+import {
+  type DeployContext,
+  deleteCloudflareAccessForApp,
+  deployApp,
+  stopPreview,
+  syncCaddy,
+  syncCloudflareAccessForApp,
+} from "./deploy.ts";
 import type { DockerClient } from "./docker.ts";
 import { FEEDBACK_WIDGET_JS } from "./feedback.ts";
 import { type GitHubClient, verifyWebhookSignature } from "./github.ts";
@@ -64,6 +71,17 @@ const FeedbackPayloadSchema = z.object({
 
 export function createServer(deps: ServerDeps): Hono {
   const app = new Hono();
+  app.onError((err, c) => {
+    const rawStatus = "status" in err && typeof err.status === "number" ? err.status : 500;
+    const status = (rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500) as
+      | 400
+      | 401
+      | 403
+      | 404
+      | 409
+      | 500;
+    return c.json({ error: err.message || "Internal Server Error" }, status);
+  });
   const deployCtx: DeployContext = {
     store: deps.store,
     secrets: deps.secrets,
@@ -101,10 +119,25 @@ export function createServer(deps: ServerDeps): Hono {
     const cfg = deps.store.getConfig();
     if (!cfg.githubTokenEnc) return c.json({ error: "GitHub is not configured" }, 400);
 
-    const sender = c.req.header("cf-access-authenticated-user-email") || "anonymous";
-    const isOwner = cfg.ownerEmail && sender.toLowerCase() === cfg.ownerEmail.toLowerCase();
-    // Only the owner can directly apply scope/build trigger labels from the widget.
-    const label = isOwner || cfg.mode === "local" ? parsed.data.mode : "feedback";
+    // In live mode, require a cryptographically verified Cloudflare Access JWT to grant owner
+    // trigger labels (`scope`/`build`) so spoofed headers on public apps cannot trigger agents.
+    let sender = "anonymous";
+    let isOwner = false;
+    if (cfg.mode === "live") {
+      const jwt = extractCfAccessJwt((name) => c.req.header(name));
+      if (jwt && cfg.cfTeamDomain) {
+        const verified = await verifyCfAccessJwt(jwt, cfg.cfTeamDomain);
+        if (verified) {
+          sender = verified.email;
+          isOwner = Boolean(cfg.ownerEmail && verified.email === cfg.ownerEmail.toLowerCase());
+        }
+      }
+    } else {
+      sender = c.req.header("cf-access-authenticated-user-email") || cfg.ownerEmail || "local";
+      isOwner = true;
+    }
+
+    const label = isOwner ? parsed.data.mode : "feedback";
     const labels = label === "feedback" ? ["feedback"] : ["feedback", label];
 
     const bodyLines = [
@@ -160,6 +193,12 @@ export function createServer(deps: ServerDeps): Hono {
         void deployApp(deployCtx, { slug: target.slug, kind: "prod", ref: target.branch }).catch(
           () => {},
         );
+      } else if (
+        event === "pull_request" &&
+        payload.action === "closed" &&
+        payload.pull_request?.head?.ref
+      ) {
+        void stopPreview(deployCtx, target.slug, payload.pull_request.head.ref).catch(() => {});
       } else if (
         event === "pull_request" &&
         (payload.action === "opened" ||
@@ -232,23 +271,26 @@ export function createServer(deps: ServerDeps): Hono {
     await deps.github.verifyToken(githubToken);
     const { accountId, zoneId } = await deps.cloudflare.resolveZone(cfToken, domain);
     const teamDomain = await deps.cloudflare.getTeamDomain(cfToken, accountId);
-    const { tunnelId, tunnelToken } = await deps.cloudflare.ensureTunnel({
-      token: cfToken,
-      accountId,
-      zoneId,
-      domain,
+    const cfCtx = { token: cfToken, accountId, zoneId, domain };
+    const { tunnelId, tunnelToken } = await deps.cloudflare.ensureTunnel(cfCtx);
+    const prevCfg = deps.store.getConfig();
+    const hqAccess = await deps.cloudflare.syncAccessApp(cfCtx, {
+      name: "Dockyard HQ",
+      hostname: `hq.${domain}`,
+      mode: "private",
+      ownerEmail,
+      allowlistEmails: [],
+      existingAppId: prevCfg.cfHqAccessAppId ?? null,
     });
-    const hqAccess = await deps.cloudflare.syncAccessApp(
-      { token: cfToken, accountId, zoneId, domain },
-      {
-        name: "Dockyard HQ",
-        hostname: `hq.${domain}`,
-        mode: "private",
-        ownerEmail,
-        allowlistEmails: [],
-        existingAppId: null,
-      },
-    );
+    // Wildcard owner-only Access App ensures PR previews (*--<slug>.<domain>) fail closed.
+    const wildcardAccess = await deps.cloudflare.syncAccessApp(cfCtx, {
+      name: `Dockyard Previews (*.${domain})`,
+      hostname: `*.${domain}`,
+      mode: "private",
+      ownerEmail,
+      allowlistEmails: [],
+      existingAppId: prevCfg.cfWildcardAccessAppId ?? null,
+    });
 
     deps.store.saveConfig({
       mode: "live",
@@ -263,16 +305,22 @@ export function createServer(deps: ServerDeps): Hono {
       cfTunnelId: tunnelId,
       cfTunnelTokenEnc: deps.secrets.encrypt(tunnelToken),
       cfTeamDomain: teamDomain,
+      cfHqAccessAppId: hqAccess.appId ?? undefined,
       cfHqAud: hqAccess.aud ?? undefined,
+      cfWildcardAccessAppId: wildcardAccess.appId ?? undefined,
+      cfWildcardAccessAud: wildcardAccess.aud ?? undefined,
     });
 
-    await deps.docker.ensureCloudflared(tunnelToken, deps.controlNetwork).catch(() => {});
+    await deps.docker
+      .ensureCloudflared(tunnelToken, deps.controlNetwork, { forceRestart: true })
+      .catch(() => {});
     await syncCaddy(deployCtx).catch(() => {});
 
     return c.json({
       ok: true,
       mode: "live",
       hqUrl: `https://hq.${domain}`,
+      webhookUrl: `https://hq.${domain}/api/webhooks/github`,
       apiToken,
       webhookSecret,
     });
@@ -288,12 +336,14 @@ export function createServer(deps: ServerDeps): Hono {
         pentestImage: z.string().optional(),
         pentestAutoOnPublic: z.boolean().optional(),
         rotateApiToken: z.boolean().optional(),
+        rotateWebhookSecret: z.boolean().optional(),
       })
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: body.error.flatten() }, 400);
 
     const patch: Record<string, unknown> = {};
     let newApiToken: string | undefined;
+    let newWebhookSecret: string | undefined;
 
     if (body.data.githubToken?.trim()) {
       await deps.github.verifyToken(body.data.githubToken.trim());
@@ -313,9 +363,13 @@ export function createServer(deps: ServerDeps): Hono {
       newApiToken = generateToken("dy");
       patch.apiTokenHash = hashToken(newApiToken);
     }
+    if (body.data.rotateWebhookSecret) {
+      newWebhookSecret = generateToken("whsec");
+      patch.githubWebhookSecretEnc = deps.secrets.encrypt(newWebhookSecret);
+    }
 
     deps.store.saveConfig(patch);
-    return c.json({ ok: true, apiToken: newApiToken });
+    return c.json({ ok: true, apiToken: newApiToken, webhookSecret: newWebhookSecret });
   });
 
   api.get("/github/repos", async (c) => {
@@ -391,6 +445,16 @@ export function createServer(deps: ServerDeps): Hono {
     if (item.activeContainer) {
       await deps.docker.stopAndRemove(item.activeContainer).catch(() => {});
     }
+    for (const preview of deps.store.listActivePreviews()) {
+      if (preview.slug === item.slug && preview.containerName) {
+        await deps.docker.stopAndRemove(preview.containerName).catch(() => {});
+      }
+    }
+    const appNet = `dockyard-app-${item.slug}`;
+    await deps.docker.disconnectNetwork(deps.caddyContainer, appNet).catch(() => {});
+    await deps.docker.removeNetwork(appNet).catch(() => {});
+    await deleteCloudflareAccessForApp(deployCtx, item).catch(() => {});
+
     deps.store.deleteApp(item.slug);
     await syncCaddy(deployCtx).catch(() => {});
     return c.json({ ok: true });
@@ -411,12 +475,25 @@ export function createServer(deps: ServerDeps): Hono {
 
   api.post("/apps/:slug/rollback", async (c) => {
     const slug = c.req.param("slug");
-    const deploys = deps.store
-      .listDeploys(slug, 20)
-      .filter((d) => d.kind === "prod" && d.status === "running");
-    const prev = deploys[1];
+    const item = deps.store.getApp(slug);
+    if (!item) return c.json({ error: "Not found" }, 404);
+    const prev = deps.store
+      .listDeploys(slug, 30)
+      .find(
+        (d) =>
+          d.kind === "prod" &&
+          (d.status === "stopped" || d.status === "running") &&
+          d.sha !== "head" &&
+          d.sha !== item.activeSha,
+      );
     if (!prev) return c.json({ error: "No previous deploy to roll back to" }, 400);
-    const result = await deployApp(deployCtx, { slug, kind: "prod", ref: prev.sha, sha: prev.sha });
+    const result = await deployApp(deployCtx, {
+      slug,
+      kind: "prod",
+      ref: prev.sha,
+      sha: prev.sha,
+      useExistingImage: true,
+    });
     return c.json({ deploy: result });
   });
 

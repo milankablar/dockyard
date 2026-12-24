@@ -155,4 +155,88 @@ describe("Dockyard HQ dual-viewport E2E", () => {
       await browser.close();
     }
   });
+
+  test("Live setup transitions cleanly to Handoff screen and reloads into Cloudflare Access gate", async () => {
+    const liveDir = fs.mkdtempSync(path.join(os.tmpdir(), "dockyard-e2e-live-"));
+    const liveStore = new Store(path.join(liveDir, "dockyard.db"));
+    const liveSecrets = new SecretBox(path.join(liveDir, "keys"));
+
+    const gh = new GitHubClient();
+    gh.verifyToken = async () => ({ login: "milankablar" });
+
+    const cf = new CloudflareClient();
+    cf.resolveZone = async () => ({ accountId: "acc-1", zoneId: "zone-1" });
+    cf.getTeamDomain = async () => "team.cloudflareaccess.com";
+    cf.ensureTunnel = async () => ({ tunnelId: "tun-1", tunnelToken: "tun-tok-1" });
+    const syncedHostnames: string[] = [];
+    cf.syncAccessApp = async (_ctx, opts) => {
+      syncedHostnames.push(opts.hostname);
+      return { appId: `app-${syncedHostnames.length}`, aud: `aud-${syncedHostnames.length}` };
+    };
+
+    const liveApp = createServer({
+      store: liveStore,
+      secrets: liveSecrets,
+      docker: new DockerClient(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+      caddy: new CaddyClient("/nonexistent.sock"),
+      cloudflare: cf,
+      github: gh,
+      webDistDir: path.resolve("dist/web"),
+      commitSha: "e2e-live",
+      caddyContainer: "dockyard-caddy",
+      dockyardUpstream: "dockyard:3000",
+      controlNetwork: "dockyard_control",
+      dataVolumePrefix: "dockyard",
+    });
+
+    const liveSrv = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: liveApp.fetch });
+    const liveUrl = `http://127.0.0.1:${liveSrv.port}`;
+    const browser = await chromium.launch({ headless: true });
+
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await ctx.newPage();
+      const errors: string[] = [];
+      page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+      await page.goto(liveUrl, { waitUntil: "networkidle" });
+      await page.getByRole("button", { name: "Live Domain" }).click();
+      await page.getByPlaceholder("yourdomain.dev").fill("example.dev");
+      await page.getByPlaceholder("you@example.com").fill("owner@example.dev");
+      await page.getByPlaceholder("ghp_... or github_pat_...").fill("ghp_test_token_123456");
+      await page.getByPlaceholder("Cloudflare bearer token").fill("cf_test_token_123456");
+      await page.getByRole("button", { name: "Provision Tunnel & Open HQ" }).click();
+
+      // Must show Live Handoff screen with credentials & HQ link (NOT fail with 401).
+      await page.getByText("Save credentials & open Live HQ").waitFor();
+      await page.getByText("https://hq.example.dev/api/webhooks/github").waitFor();
+      await page.screenshot({
+        path: path.join(ARTIFACT_DIR, "desktop-live-handoff.png"),
+        fullPage: true,
+      });
+
+      // Verify both HQ and wildcard *.example.dev Access Apps were provisioned.
+      expect(syncedHostnames).toEqual(["hq.example.dev", "*.example.dev"]);
+
+      // Reloading localhost now fails closed into the Auth Required screen (NOT Setup wizard).
+      await page.reload({ waitUntil: "networkidle" });
+      await page.getByText("Cloudflare Access Required").waitFor();
+      await page.screenshot({
+        path: path.join(ARTIFACT_DIR, "desktop-auth-gate.png"),
+        fullPage: true,
+      });
+
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      );
+      expect(overflow).toBe(true);
+      expect(errors).toEqual([]);
+      await ctx.close();
+    } finally {
+      await browser.close();
+      liveSrv.stop(true);
+      liveStore.close();
+      fs.rmSync(liveDir, { recursive: true, force: true });
+    }
+  });
 });

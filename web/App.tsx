@@ -1,6 +1,12 @@
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import type { AccessMode } from "../src/types.ts";
-import { type AppDetailResponse, type AppSummary, api, type StatusResponse } from "./api.ts";
+import {
+  ApiError,
+  type AppDetailResponse,
+  type AppSummary,
+  api,
+  type StatusResponse,
+} from "./api.ts";
 
 type View = "board" | "app" | "settings";
 type AppTab = "overview" | "access" | "pentest" | "logs";
@@ -28,10 +34,17 @@ export function App() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [toast, setToast] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [authBlocked, setAuthBlocked] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [setupCreds, setSetupCreds] = useState<{ apiToken: string; webhookSecret: string } | null>(
     null,
   );
+  const [liveHandoff, setLiveHandoff] = useState<{
+    hqUrl: string;
+    webhookUrl: string;
+    apiToken: string;
+    webhookSecret: string;
+  } | null>(null);
 
   const notify = useCallback((kind: "ok" | "err", text: string) => {
     setToast({ kind, text });
@@ -42,13 +55,18 @@ export function App() {
     async (withPulse = false) => {
       try {
         const s = await api.status();
+        setAuthBlocked(null);
         setStatus(s);
         if (s.mode !== "unconfigured") {
           const res = await api.apps(withPulse && s.hasGithub);
           setApps(res.apps);
         }
       } catch (err) {
-        notify("err", err instanceof Error ? err.message : "Failed to load Dockyard");
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          setAuthBlocked(err.message);
+        } else {
+          notify("err", err instanceof Error ? err.message : "Failed to load Dockyard");
+        }
       } finally {
         setLoading(false);
       }
@@ -83,11 +101,49 @@ export function App() {
     );
   }
 
+  if (liveHandoff) {
+    return <LiveHandoffView handoff={liveHandoff} />;
+  }
+
+  if (authBlocked) {
+    return (
+      <div className="min-h-screen bg-zinc-950 flex items-center justify-center px-4 py-10">
+        <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6 sm:p-8 space-y-4">
+          <div className="text-xs font-semibold uppercase tracking-wider text-amber-400">
+            Live Mode Active
+          </div>
+          <h1 className="text-xl font-semibold text-white">Cloudflare Access Required</h1>
+          <p className="text-sm text-zinc-400">
+            Dockyard HQ is configured in live mode and fails closed without a verified Cloudflare
+            Access session ({authBlocked}). Open your live <span className="font-mono">hq.*</span>{" "}
+            URL to sign in.
+          </p>
+          <button
+            type="button"
+            onClick={() => void refreshBoard(true)}
+            className="w-full min-h-11 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-sm font-medium text-white cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (!status || status.mode === "unconfigured") {
     return (
       <SetupView
-        onComplete={(creds) => {
-          setSetupCreds(creds);
+        onComplete={(res) => {
+          if (res.mode === "live" && res.hqUrl) {
+            setLiveHandoff({
+              hqUrl: res.hqUrl,
+              webhookUrl: res.webhookUrl ?? `${res.hqUrl}/api/webhooks/github`,
+              apiToken: res.apiToken,
+              webhookSecret: res.webhookSecret,
+            });
+            return;
+          }
+          setSetupCreds({ apiToken: res.apiToken, webhookSecret: res.webhookSecret });
           void refreshBoard(true);
         }}
         notify={notify}
@@ -242,7 +298,7 @@ export function App() {
           <SettingsView
             status={status}
             onSaved={() => void refreshBoard(false)}
-            onNewToken={(tok) => setSetupCreds({ apiToken: tok, webhookSecret: "(unchanged)" })}
+            onNewCreds={(creds) => setSetupCreds(creds)}
             notify={notify}
           />
         )}
@@ -286,8 +342,69 @@ export function App() {
   );
 }
 
+function LiveHandoffView(props: {
+  handoff: {
+    hqUrl: string;
+    webhookUrl: string;
+    apiToken: string;
+    webhookSecret: string;
+  };
+}) {
+  return (
+    <div className="min-h-screen bg-zinc-950 flex items-center justify-center px-4 py-10">
+      <div className="w-full max-w-lg rounded-2xl border border-emerald-500/30 bg-zinc-900/70 p-6 sm:p-8 space-y-5">
+        <div className="space-y-1.5">
+          <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-400">
+            <span className="h-2 w-2 rounded-full bg-emerald-400" />
+            Tunnel & Access Provisioned
+          </div>
+          <h1 className="text-2xl font-semibold tracking-tight text-white">
+            Save credentials & open Live HQ
+          </h1>
+          <p className="text-sm text-zinc-400">
+            Local unauthenticated access is now closed. Copy your one-time CLI token and GitHub
+            webhook secret, then continue at your Cloudflare Access protected HQ URL.
+          </p>
+        </div>
+
+        <div className="rounded-xl bg-zinc-950 border border-zinc-800 p-4 font-mono text-xs text-zinc-200 space-y-2 overflow-x-auto">
+          <div>
+            <span className="text-zinc-500">HQ URL: </span>
+            {props.handoff.hqUrl}
+          </div>
+          <div>
+            <span className="text-zinc-500">CLI Init: </span>
+            dockyard init {props.handoff.hqUrl} {props.handoff.apiToken}
+          </div>
+          <div>
+            <span className="text-zinc-500">Webhook URL: </span>
+            {props.handoff.webhookUrl}
+          </div>
+          <div>
+            <span className="text-zinc-500">Webhook Secret: </span>
+            {props.handoff.webhookSecret}
+          </div>
+        </div>
+
+        <a
+          href={props.handoff.hqUrl}
+          className="w-full min-h-11 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-sm flex items-center justify-center transition"
+        >
+          Open Live HQ ({props.handoff.hqUrl}) ↗
+        </a>
+      </div>
+    </div>
+  );
+}
+
 function SetupView(props: {
-  onComplete: (creds: { apiToken: string; webhookSecret: string }) => void;
+  onComplete: (res: {
+    mode: "local" | "live";
+    apiToken: string;
+    webhookSecret: string;
+    hqUrl?: string;
+    webhookUrl?: string;
+  }) => void;
   notify: (kind: "ok" | "err", text: string) => void;
 }) {
   const [mode, setMode] = useState<"local" | "live">("local");
@@ -308,7 +425,7 @@ function SetupView(props: {
           ? { mode: "local", ownerEmail: ownerEmail || "local@localhost", githubToken }
           : { mode: "live", domain, ownerEmail, githubToken, cfToken },
       );
-      props.onComplete({ apiToken: res.apiToken, webhookSecret: res.webhookSecret });
+      props.onComplete(res);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Setup failed";
       setError(msg);
@@ -1224,7 +1341,7 @@ function AppDetailView(props: {
 function SettingsView(props: {
   status: StatusResponse;
   onSaved: () => void;
-  onNewToken: (token: string) => void;
+  onNewCreds: (creds: { apiToken: string; webhookSecret: string }) => void;
   notify: (kind: "ok" | "err", text: string) => void;
 }) {
   const [baseUrl, setBaseUrl] = useState(props.status.pentest.baseUrl);
@@ -1314,7 +1431,10 @@ function SettingsView(props: {
 
         <div className="pt-3 border-t border-zinc-800 space-y-3">
           <h2 className="font-semibold text-white">GitHub Integration</h2>
-          <Field label={`GitHub PAT ${props.status.hasGithub ? "(connected)" : "(not connected)"}`}>
+          <Field
+            label={`GitHub PAT ${props.status.hasGithub ? "(connected)" : "(not connected)"}`}
+            hint={`Webhook endpoint: ${props.status.mode === "live" ? `https://hq.${props.status.domain}` : `http://hq.${props.status.domain}:8080`}/api/webhooks/github (events: push, pull_request)`}
+          >
             <input
               type="password"
               value={githubToken}
@@ -1326,16 +1446,35 @@ function SettingsView(props: {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-          <button
-            type="button"
-            onClick={async () => {
-              const res = await api.saveSettings({ rotateApiToken: true });
-              if (res.apiToken) props.onNewToken(res.apiToken);
-            }}
-            className="min-h-11 px-4 rounded-lg border border-zinc-800 bg-zinc-950 hover:bg-zinc-800 text-sm text-zinc-300 cursor-pointer"
-          >
-            Rotate CLI Token
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await api.saveSettings({ rotateApiToken: true });
+                if (res.apiToken) {
+                  props.onNewCreds({ apiToken: res.apiToken, webhookSecret: "(unchanged)" });
+                }
+              }}
+              className="min-h-11 px-4 rounded-lg border border-zinc-800 bg-zinc-950 hover:bg-zinc-800 text-sm text-zinc-300 cursor-pointer"
+            >
+              Rotate CLI Token
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await api.saveSettings({ rotateWebhookSecret: true });
+                if (res.webhookSecret) {
+                  props.onNewCreds({
+                    apiToken: "(unchanged)",
+                    webhookSecret: res.webhookSecret,
+                  });
+                }
+              }}
+              className="min-h-11 px-4 rounded-lg border border-zinc-800 bg-zinc-950 hover:bg-zinc-800 text-sm text-zinc-300 cursor-pointer"
+            >
+              Rotate Webhook Secret
+            </button>
+          </div>
           <button
             type="submit"
             disabled={saving}
@@ -1409,7 +1548,14 @@ function AddAppModal(props: {
                     setBranch(chosen.defaultBranch);
                     if (!slug) {
                       const name = chosen.fullName.split("/")[1] ?? "";
-                      setSlug(name.toLowerCase().replace(/[^a-z0-9-]/g, "-"));
+                      setSlug(
+                        name
+                          .toLowerCase()
+                          .replace(/[^a-z0-9-]+/g, "-")
+                          .replace(/-+/g, "-")
+                          .replace(/^-+|-+$/g, "")
+                          .slice(0, 40),
+                      );
                     }
                   }
                 }}

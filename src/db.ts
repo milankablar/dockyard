@@ -161,11 +161,27 @@ export class Store {
     const createdAt = existing?.createdAt ?? app.createdAt ?? now;
     this.sqlite
       .query(
-        `INSERT OR REPLACE INTO apps (
+        `INSERT INTO apps (
           slug, repo, branch, port, healthcheck, db_mode, memory, access_mode,
           allowlist_json, feedback_enabled, active_sha, active_container, status,
           cf_access_app_id, env_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(slug) DO UPDATE SET
+          repo = excluded.repo,
+          branch = excluded.branch,
+          port = excluded.port,
+          healthcheck = excluded.healthcheck,
+          db_mode = excluded.db_mode,
+          memory = excluded.memory,
+          access_mode = excluded.access_mode,
+          allowlist_json = excluded.allowlist_json,
+          feedback_enabled = excluded.feedback_enabled,
+          active_sha = excluded.active_sha,
+          active_container = excluded.active_container,
+          status = excluded.status,
+          cf_access_app_id = excluded.cf_access_app_id,
+          env_json = excluded.env_json,
+          updated_at = excluded.updated_at`,
       )
       .run(
         app.slug,
@@ -218,15 +234,18 @@ export class Store {
 
   updateDeploy(
     id: string,
-    patch: Partial<Pick<DeployRecord, "status" | "containerName" | "url" | "log" | "finishedAt">>,
+    patch: Partial<
+      Pick<DeployRecord, "sha" | "status" | "containerName" | "url" | "log" | "finishedAt">
+    >,
   ): void {
     const cur = this.getDeploy(id);
     if (!cur) return;
     this.sqlite
       .query(
-        `UPDATE deploys SET status = ?, container_name = ?, url = ?, log = ?, finished_at = ? WHERE id = ?`,
+        `UPDATE deploys SET sha = ?, status = ?, container_name = ?, url = ?, log = ?, finished_at = ? WHERE id = ?`,
       )
       .run(
+        patch.sha ?? cur.sha,
         patch.status ?? cur.status,
         patch.containerName !== undefined ? patch.containerName : cur.containerName,
         patch.url !== undefined ? patch.url : cur.url,
@@ -234,6 +253,46 @@ export class Store {
         patch.finishedAt !== undefined ? patch.finishedAt : cur.finishedAt,
         id,
       );
+  }
+
+  markDeploysStopped(
+    slug: string,
+    kind: "prod" | "preview",
+    opts?: { ref?: string; exceptId?: string },
+  ): void {
+    const conditions = ["slug = ?", "kind = ?", "status = 'running'"];
+    const params: string[] = [slug, kind];
+    if (opts?.ref) {
+      conditions.push("ref = ?");
+      params.push(opts.ref);
+    }
+    if (opts?.exceptId) {
+      conditions.push("id != ?");
+      params.push(opts.exceptId);
+    }
+    this.sqlite
+      .query(`UPDATE deploys SET status = 'stopped' WHERE ${conditions.join(" AND ")}`)
+      .run(...params);
+  }
+
+  failInterruptedRuns(): { deploys: number; scans: number } {
+    const now = new Date().toISOString();
+    const depRes = this.sqlite
+      .query(
+        "UPDATE deploys SET status = 'failed', finished_at = COALESCE(finished_at, ?) WHERE status = 'building'",
+      )
+      .run(now);
+    const scanRes = this.sqlite
+      .query(
+        "UPDATE scans SET status = 'failed', finished_at = COALESCE(finished_at, ?) WHERE status = 'running'",
+      )
+      .run(now);
+    this.sqlite
+      .query(
+        "UPDATE apps SET status = CASE WHEN active_container IS NOT NULL THEN 'running' ELSE 'failed' END WHERE status = 'building'",
+      )
+      .run();
+    return { deploys: depRes.changes, scans: scanRes.changes };
   }
 
   getDeploy(id: string): DeployRecord | null {

@@ -16,8 +16,10 @@ export interface CfContext {
 export class CloudflareClient {
   private readonly baseUrl = "https://api.cloudflare.com/client/v4";
 
+  constructor(private readonly fetchFn: typeof fetch = fetch) {}
+
   private async req<T>(token: string, method: string, path: string, body?: unknown): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
+    const res = await this.fetchFn(`${this.baseUrl}${path}`, {
       method,
       headers: {
         Authorization: `Bearer ${token}`,
@@ -136,25 +138,18 @@ export class CloudflareClient {
       existingAppId: string | null;
     },
   ): Promise<{ appId: string | null; aud: string | null }> {
-    if (opts.mode === "public") {
-      if (opts.existingAppId) {
-        await this.req(
-          ctx.token,
-          "DELETE",
-          `/accounts/${ctx.accountId}/access/apps/${opts.existingAppId}`,
-        ).catch(() => {});
-      }
-      return { appId: null, aud: null };
+    let appId = opts.existingAppId;
+    if (!appId) {
+      const existingApps = await this.req<Array<{ id: string; domain?: string }>>(
+        ctx.token,
+        "GET",
+        `/accounts/${ctx.accountId}/access/apps`,
+      ).catch(() => []);
+      const found = existingApps.find(
+        (a) => a.domain?.toLowerCase() === opts.hostname.toLowerCase(),
+      );
+      if (found) appId = found.id;
     }
-
-    const emails = Array.from(
-      new Set(
-        [opts.ownerEmail, ...(opts.mode === "allowlist" ? opts.allowlistEmails : [])]
-          .map((e) => e.trim().toLowerCase())
-          .filter(Boolean),
-      ),
-    );
-    const include = emails.map((email) => ({ email: { email } }));
 
     const appPayload = {
       name: opts.name,
@@ -163,11 +158,11 @@ export class CloudflareClient {
       session_duration: "24h",
     };
 
-    const app = opts.existingAppId
+    const app = appId
       ? await this.req<{ id: string; aud: string }>(
           ctx.token,
           "PUT",
-          `/accounts/${ctx.accountId}/access/apps/${opts.existingAppId}`,
+          `/accounts/${ctx.accountId}/access/apps/${appId}`,
           appPayload,
         )
       : await this.req<{ id: string; aud: string }>(
@@ -182,12 +177,29 @@ export class CloudflareClient {
       "GET",
       `/accounts/${ctx.accountId}/access/apps/${app.id}/policies`,
     );
-    const policyPayload = {
-      name: "Dockyard Allowlist",
-      decision: "allow",
-      precedence: 1,
-      include,
-    };
+
+    // Public apps use an explicit Cloudflare Access "bypass" policy so they override
+    // the owner-only *.domain wildcard Access App while previews stay fail-closed.
+    const policyPayload =
+      opts.mode === "public"
+        ? {
+            name: "Dockyard Public Bypass",
+            decision: "bypass",
+            precedence: 1,
+            include: [{ everyone: {} }],
+          }
+        : {
+            name: "Dockyard Allowlist",
+            decision: "allow",
+            precedence: 1,
+            include: Array.from(
+              new Set(
+                [opts.ownerEmail, ...(opts.mode === "allowlist" ? opts.allowlistEmails : [])]
+                  .map((e) => e.trim().toLowerCase())
+                  .filter(Boolean),
+              ),
+            ).map((email) => ({ email: { email } })),
+          };
 
     if (policies[0]?.id) {
       await this.req(
@@ -206,5 +218,9 @@ export class CloudflareClient {
     }
 
     return { appId: app.id, aud: app.aud };
+  }
+
+  async deleteAccessApp(ctx: CfContext, appId: string): Promise<void> {
+    await this.req(ctx.token, "DELETE", `/accounts/${ctx.accountId}/access/apps/${appId}`);
   }
 }

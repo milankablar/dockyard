@@ -43,6 +43,7 @@ export interface RunContainerOpts {
   labels?: Record<string, string>;
   cmd?: string[];
   extraNetworks?: string[];
+  restartPolicy?: "unless-stopped" | "no";
 }
 
 export class DockerClient {
@@ -50,6 +51,16 @@ export class DockerClient {
 
   async run(args: string[], opts?: { cwd?: string; timeoutMs?: number }): Promise<CmdOutput> {
     return this.execCmd(args, opts);
+  }
+
+  async imageExists(tag: string): Promise<boolean> {
+    const res = await this.execCmd(["image", "inspect", tag]);
+    return res.exitCode === 0;
+  }
+
+  async isContainerRunning(name: string): Promise<boolean> {
+    const res = await this.execCmd(["inspect", "-f", "{{.State.Running}}", name]);
+    return res.exitCode === 0 && res.stdout.trim() === "true";
   }
 
   async ensureNetwork(name: string, internal = false): Promise<void> {
@@ -95,7 +106,7 @@ export class DockerClient {
       "--name",
       opts.name,
       "--restart",
-      "unless-stopped",
+      opts.restartPolicy ?? "unless-stopped",
       "--network",
       opts.network,
       "--cap-drop=ALL",
@@ -135,6 +146,10 @@ export class DockerClient {
     }
   }
 
+  async disconnectNetwork(container: string, network: string): Promise<void> {
+    await this.execCmd(["network", "disconnect", "-f", network, container]);
+  }
+
   async stopAndRemove(name: string): Promise<void> {
     await this.execCmd(["rm", "-f", name]);
   }
@@ -158,27 +173,45 @@ export class DockerClient {
     containerName: string,
     port: number,
     healthPath: string,
-    timeoutMs = 45_000,
+    opts?: { timeoutMs?: number; probeContainer?: string },
   ): Promise<void> {
+    const timeoutMs = opts?.timeoutMs ?? 45_000;
     const deadline = Date.now() + timeoutMs;
     const url = `http://${containerName}:${port}${healthPath}`;
     let lastErr = "no response";
 
     while (Date.now() < deadline) {
-      try {
-        const res = await fetch(url, { signal: AbortSignal.timeout(2_500) });
-        if (res.ok) return;
-        lastErr = `HTTP ${res.status}`;
-      } catch (err) {
-        lastErr = err instanceof Error ? err.message : String(err);
+      if (opts?.probeContainer) {
+        const res = await this.execCmd(
+          ["exec", opts.probeContainer, "wget", "-q", "-O", "/dev/null", "-T", "3", url],
+          { timeoutMs: 5_000 },
+        );
+        if (res.exitCode === 0) return;
+        lastErr = res.stderr.trim() || `exit ${res.exitCode}`;
+      } else {
+        try {
+          const res = await fetch(url, { signal: AbortSignal.timeout(2_500) });
+          if (res.ok) return;
+          lastErr = `HTTP ${res.status}`;
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : String(err);
+        }
       }
       await Bun.sleep(1_000);
     }
     throw new Error(`Healthcheck ${url} timed out (${lastErr})`);
   }
 
-  async ensureCloudflared(tunnelToken: string, controlNetwork: string): Promise<void> {
+  async ensureCloudflared(
+    tunnelToken: string,
+    controlNetwork: string,
+    opts?: { forceRestart?: boolean },
+  ): Promise<void> {
     const name = "dockyard-cloudflared";
+    if (!opts?.forceRestart && (await this.isContainerRunning(name))) {
+      await this.connectNetwork(name, controlNetwork).catch(() => {});
+      return;
+    }
     await this.stopAndRemove(name);
     const res = await this.execCmd([
       "run",
