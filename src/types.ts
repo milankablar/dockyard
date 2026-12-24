@@ -73,7 +73,10 @@ export interface SystemConfig {
   cfTunnelId?: string;
   cfTunnelTokenEnc?: string;
   cfTeamDomain?: string;
+  cfHqAccessAppId?: string;
   cfHqAud?: string;
+  cfWildcardAccessAppId?: string;
+  cfWildcardAccessAud?: string;
   pentestBaseUrl?: string;
   pentestModel?: string;
   pentestApiKeyEnc?: string;

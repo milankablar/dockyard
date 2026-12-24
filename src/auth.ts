@@ -18,18 +18,24 @@ function getJwks(teamDomain: string) {
 export async function verifyCfAccessJwt(
   token: string,
   teamDomain: string,
-  aud: string,
+  aud?: string,
 ): Promise<{ email: string } | null> {
   try {
     const { payload } = await jwtVerify(token, getJwks(teamDomain), {
       issuer: `https://${teamDomain}`,
-      audience: aud,
+      ...(aud ? { audience: aud } : {}),
     });
     const email = typeof payload.email === "string" ? payload.email.toLowerCase() : "";
     return email ? { email } : null;
   } catch {
     return null;
   }
+}
+
+export function extractCfAccessJwt(headerFn: (name: string) => string | undefined): string | null {
+  return (
+    headerFn("cf-access-jwt-assertion") ?? parseCookie(headerFn("cookie") ?? "", "CF_Authorization")
+  );
 }
 
 export function requireAuth(store: Store): MiddlewareHandler {

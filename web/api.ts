@@ -44,6 +44,16 @@ export interface AppDetailResponse {
   pulse: GitHubPulse | null;
 }
 
+export class ApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
     method,
@@ -58,7 +68,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
         : data.error
           ? JSON.stringify(data.error)
           : `Request failed (${res.status})`;
-    throw new Error(err);
+    throw new ApiError(res.status, err);
   }
   return data;
 }
@@ -66,13 +76,20 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 export const api = {
   status: () => request<StatusResponse>("GET", "/api/status"),
   setup: (body: Record<string, unknown>) =>
-    request<{ ok: boolean; apiToken: string; webhookSecret: string; hqUrl?: string }>(
-      "POST",
-      "/api/setup",
+    request<{
+      ok: boolean;
+      mode: "local" | "live";
+      apiToken: string;
+      webhookSecret: string;
+      hqUrl?: string;
+      webhookUrl?: string;
+    }>("POST", "/api/setup", body),
+  saveSettings: (body: Record<string, unknown>) =>
+    request<{ ok: boolean; apiToken?: string; webhookSecret?: string }>(
+      "PUT",
+      "/api/settings",
       body,
     ),
-  saveSettings: (body: Record<string, unknown>) =>
-    request<{ ok: boolean; apiToken?: string }>("PUT", "/api/settings", body),
   repos: () =>
     request<{ repos: Array<{ fullName: string; defaultBranch: string; private: boolean }> }>(
       "GET",

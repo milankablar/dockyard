@@ -5,9 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import type OpenAI from "openai";
 import { normalizeAccessMode, parseAppYaml } from "../src/app-yaml.ts";
-import { buildCaddyfile, CaddyClient } from "../src/caddy.ts";
+import { buildCaddyfile, CaddyClient, formatPreviewLabel } from "../src/caddy.ts";
 import { CloudflareClient } from "../src/cloudflare.ts";
 import { Store } from "../src/db.ts";
+import { deployApp, reconcileOnStartup, stopPreview } from "../src/deploy.ts";
 import { DockerClient } from "../src/docker.ts";
 import { GitHubClient, verifyWebhookSignature } from "../src/github.ts";
 import { parseFindingsJson, runPentest } from "../src/pentest.ts";
@@ -123,6 +124,344 @@ describe("Caddyfile generator", () => {
     const blogSection = caddyfile.split("http://blog.example.dev:8080")[1] ?? "";
     expect(blogSection).not.toContain("X-Robots-Tag");
     expect(blogSection).not.toContain("/__dockyard/*");
+    expect(blogSection).toContain("header_up -Cf-Access-Authenticated-User-Email");
+    store.close();
+  });
+
+  test("deduplicates preview host blocks and keeps DNS preview labels <= 63 chars", () => {
+    const longRef = "feature/very-long-branch-name-that-exceeds-dns-label-limits-easily-2026";
+    const labelA = formatPreviewLabel("my-long-application-slug", `${longRef}-a`);
+    const labelB = formatPreviewLabel("my-long-application-slug", `${longRef}-b`);
+    expect(labelA.length).toBeLessThanOrEqual(63);
+    expect(labelB.length).toBeLessThanOrEqual(63);
+    expect(labelA).not.toBe(labelB);
+    expect(labelA).toMatch(/^[a-z0-9][a-z0-9-]*[a-z0-9]$/);
+
+    const store = new Store(":memory:");
+    store.saveConfig({ mode: "live", domain: "example.dev", ownerEmail: "me@example.dev" });
+    const app = store.upsertApp({
+      slug: "notes",
+      repo: "me/notes",
+      branch: "main",
+      port: 3000,
+      healthcheck: "/healthz",
+      dbMode: "none",
+      memory: "512m",
+      accessMode: "private",
+      allowlistEmails: [],
+      feedbackEnabled: true,
+      activeSha: "abcdef123456",
+      activeContainer: "dockyard-notes-abcdef12",
+      status: "running",
+      cfAccessAppId: null,
+      envEnc: {},
+    });
+    const dupPreview1 = {
+      id: "p1",
+      slug: "notes",
+      kind: "preview" as const,
+      ref: "feat/ui",
+      sha: "11111111",
+      status: "running" as const,
+      containerName: "dockyard-preview-feat-ui--notes",
+      url: "https://feat-ui--notes.example.dev",
+      log: "",
+      createdAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+    };
+    const dupPreview2 = { ...dupPreview1, id: "p2", sha: "22222222" };
+    const caddyfile = buildCaddyfile({
+      config: store.getConfig(),
+      apps: [app],
+      previews: [dupPreview1, dupPreview2],
+      dockyardUpstream: "dockyard:3000",
+    });
+    const matches = caddyfile.match(/http:\/\/feat-ui--notes\.example\.dev:8080/g) ?? [];
+    expect(matches).toHaveLength(1);
+    store.close();
+  });
+});
+
+describe("CloudflareClient Access policies", () => {
+  test("reuses existing app by domain and uses bypass policy for public apps", async () => {
+    const requests: Array<{ method: string; url: string; body?: unknown }> = [];
+    const cf = new CloudflareClient((async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      requests.push({ method, url, body });
+
+      if (method === "GET" && url.endsWith("/access/apps")) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: [{ id: "app-existing", domain: "blog.example.dev" }],
+          }),
+        );
+      }
+      if (method === "PUT" && url.includes("/access/apps/app-existing")) {
+        return new Response(
+          JSON.stringify({ success: true, result: { id: "app-existing", aud: "aud-blog" } }),
+        );
+      }
+      if (method === "GET" && url.endsWith("/policies")) {
+        return new Response(JSON.stringify({ success: true, result: [] }));
+      }
+      return new Response(JSON.stringify({ success: true, result: { id: "pol-1" } }));
+    }) as typeof fetch);
+
+    const res = await cf.syncAccessApp(
+      { token: "cf-tok", accountId: "acc1", zoneId: "z1", domain: "example.dev" },
+      {
+        name: "Dockyard: blog",
+        hostname: "blog.example.dev",
+        mode: "public",
+        ownerEmail: "me@example.dev",
+        allowlistEmails: [],
+        existingAppId: null,
+      },
+    );
+
+    expect(res).toEqual({ appId: "app-existing", aud: "aud-blog" });
+    const policyReq = requests.find((r) => r.method === "POST" && r.url.endsWith("/policies"));
+    expect(policyReq?.body).toEqual({
+      name: "Dockyard Public Bypass",
+      decision: "bypass",
+      precedence: 1,
+      include: [{ everyone: {} }],
+    });
+  });
+});
+
+describe("Startup reconciliation, isolation, rollback, and preview cleanup", () => {
+  test("reconcileOnStartup recovers interrupted runs, reconnects Caddy networks, preserves running cloudflared, and retries Caddy", async () => {
+    const dir = makeTmpDir();
+    const store = new Store(":memory:");
+    const secrets = new SecretBox(dir);
+    store.saveConfig({
+      mode: "live",
+      domain: "example.dev",
+      ownerEmail: "me@example.dev",
+      cfTunnelTokenEnc: secrets.encrypt("tunnel-tok-123"),
+    });
+    store.upsertApp({
+      slug: "notes",
+      repo: "me/notes",
+      branch: "main",
+      port: 3000,
+      healthcheck: "/healthz",
+      dbMode: "sqlite",
+      memory: "512m",
+      accessMode: "private",
+      allowlistEmails: [],
+      feedbackEnabled: true,
+      activeSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      activeContainer: "dockyard-notes-aaaaaaaa",
+      status: "building",
+      cfAccessAppId: null,
+      envEnc: {},
+    });
+    store.insertDeploy({
+      id: "stale-build",
+      slug: "notes",
+      kind: "prod",
+      ref: "main",
+      sha: "head",
+      status: "building",
+      containerName: null,
+      url: null,
+      log: "",
+      createdAt: new Date().toISOString(),
+      finishedAt: null,
+    });
+
+    const calls: string[][] = [];
+    const docker = new DockerClient(async (args) => {
+      calls.push(args);
+      if (args[0] === "inspect" && args[3] === "dockyard-cloudflared") {
+        return { exitCode: 0, stdout: "true\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    let caddyAttempts = 0;
+    const caddy = new CaddyClient("/nonexistent.sock");
+    caddy.apply = async () => {
+      caddyAttempts++;
+      if (caddyAttempts === 1) throw new Error("socket not ready");
+    };
+
+    const res = await reconcileOnStartup(
+      {
+        store,
+        secrets,
+        docker,
+        caddy,
+        cloudflare: new CloudflareClient(),
+        caddyContainer: "dockyard-caddy",
+        dockyardUpstream: "dockyard:3000",
+        controlNetwork: "dockyard_control",
+        dataVolumePrefix: "dockyard",
+      },
+      { caddyRetries: 3, retryDelayMs: 5 },
+    );
+
+    expect(res.interrupted.deploys).toBe(1);
+    expect(res.networksConnected).toBe(1);
+    expect(res.caddySynced).toBe(true);
+    expect(caddyAttempts).toBe(2);
+    expect(store.getApp("notes")?.status).toBe("running");
+    expect(store.getDeploy("stale-build")?.status).toBe("failed");
+    // Must NOT kill already-running dockyard-cloudflared on restart.
+    expect(calls.some((c) => c[0] === "rm" && c.includes("dockyard-cloudflared"))).toBe(false);
+    expect(
+      calls.some(
+        (c) =>
+          c[0] === "network" &&
+          c[1] === "connect" &&
+          c[2] === "dockyard-app-notes" &&
+          c[3] === "dockyard-caddy",
+      ),
+    ).toBe(true);
+    store.close();
+  });
+
+  test("rollback reuses existing image by SHA, isolates container from control network, and probes via Caddy", async () => {
+    const dir = makeTmpDir();
+    const store = new Store(":memory:");
+    const secrets = new SecretBox(dir);
+    store.saveConfig({ mode: "local", domain: "localhost", ownerEmail: "local@localhost" });
+    const prevSha = "1111111111111111111111111111111111111111";
+    const curSha = "2222222222222222222222222222222222222222";
+    store.upsertApp({
+      slug: "notes",
+      repo: "me/notes",
+      branch: "main",
+      port: 3000,
+      healthcheck: "/healthz",
+      dbMode: "sqlite",
+      memory: "512m",
+      accessMode: "private",
+      allowlistEmails: [],
+      feedbackEnabled: true,
+      activeSha: curSha,
+      activeContainer: "dockyard-notes-22222222",
+      status: "running",
+      cfAccessAppId: null,
+      envEnc: {},
+    });
+    store.insertDeploy({
+      id: "dep-1",
+      slug: "notes",
+      kind: "prod",
+      ref: "main",
+      sha: prevSha,
+      status: "stopped",
+      containerName: "dockyard-notes-11111111",
+      url: "http://notes.localhost:8080",
+      log: "",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      finishedAt: "2026-01-01T00:01:00.000Z",
+    });
+    store.insertDeploy({
+      id: "dep-2",
+      slug: "notes",
+      kind: "prod",
+      ref: "main",
+      sha: curSha,
+      status: "running",
+      containerName: "dockyard-notes-22222222",
+      url: "http://notes.localhost:8080",
+      log: "",
+      createdAt: "2026-01-02T00:00:00.000Z",
+      finishedAt: "2026-01-02T00:01:00.000Z",
+    });
+
+    const calls: string[][] = [];
+    const docker = new DockerClient(async (args) => {
+      calls.push(args);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+    const caddy = new CaddyClient("/nonexistent.sock");
+    caddy.apply = async () => {};
+
+    const rolled = await deployApp(
+      {
+        store,
+        secrets,
+        docker,
+        caddy,
+        cloudflare: new CloudflareClient(),
+        caddyContainer: "dockyard-caddy",
+        dockyardUpstream: "dockyard:3000",
+        controlNetwork: "dockyard_control",
+        dataVolumePrefix: "dockyard",
+      },
+      { slug: "notes", kind: "prod", ref: prevSha, sha: prevSha, useExistingImage: true },
+    );
+
+    expect(rolled.status).toBe("running");
+    expect(rolled.sha).toBe(prevSha);
+    expect(store.getDeploy("dep-2")?.status).toBe("stopped");
+    expect(store.getApp("notes")?.activeSha).toBe(prevSha);
+    // Reused local image directly without running docker build.
+    expect(calls.some((c) => c[0] === "image" && c[1] === "inspect")).toBe(true);
+    expect(calls.some((c) => c[0] === "build")).toBe(false);
+    // Container is NOT attached to dockyard_control (strict per-app network isolation).
+    expect(
+      calls.some(
+        (c) =>
+          c[0] === "network" &&
+          c[1] === "connect" &&
+          c[2] === "dockyard_control" &&
+          c[3] === "dockyard-notes-11111111",
+      ),
+    ).toBe(false);
+    // Health probed via Caddy container wget.
+    expect(
+      calls.some(
+        (c) =>
+          c[0] === "exec" &&
+          c[1] === "dockyard-caddy" &&
+          c[2] === "wget" &&
+          c.includes("http://dockyard-notes-11111111:3000/healthz"),
+      ),
+    ).toBe(true);
+
+    // stopPreview cleans up active preview containers on PR close.
+    store.insertDeploy({
+      id: "prev-1",
+      slug: "notes",
+      kind: "preview",
+      ref: "feat/demo",
+      sha: curSha,
+      status: "running",
+      containerName: "dockyard-preview-feat-demo--notes",
+      url: "http://feat-demo--notes.localhost:8080",
+      log: "",
+      createdAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+    });
+    const stoppedCount = await stopPreview(
+      {
+        store,
+        secrets,
+        docker,
+        caddy,
+        cloudflare: new CloudflareClient(),
+        caddyContainer: "dockyard-caddy",
+        dockyardUpstream: "dockyard:3000",
+        controlNetwork: "dockyard_control",
+        dataVolumePrefix: "dockyard",
+      },
+      "notes",
+      "feat/demo",
+    );
+    expect(stoppedCount).toBe(1);
+    expect(store.getDeploy("prev-1")?.status).toBe("stopped");
+    expect(
+      calls.some((c) => c[0] === "rm" && c.includes("dockyard-preview-feat-demo--notes")),
+    ).toBe(true);
     store.close();
   });
 });
@@ -250,6 +589,13 @@ describe("Isolated Kali + OpenAI pentest", () => {
       calls.some((c) => c[0] === "network" && c[1] === "create" && c.includes("--internal")),
     ).toBe(true);
     expect(calls.some((c) => c[0] === "network" && c[1] === "rm")).toBe(true);
+    // Verify ephemeral pentest containers use --restart no so they never resurrect on reboot.
+    const runCalls = calls.filter((c) => c[0] === "run");
+    expect(runCalls.length).toBe(2);
+    for (const rc of runCalls) {
+      const idx = rc.indexOf("--restart");
+      expect(rc[idx + 1]).toBe("no");
+    }
 
     // Verify real production secret was NEVER passed to throwaway container.
     const serialized = JSON.stringify(calls);
@@ -342,31 +688,37 @@ describe("Server API & security boundaries", () => {
     expect(envJson).toContain("DB_PASS");
     expect(envJson).not.toContain("s3cr3t-value");
 
-    // Feedback from non-owner downgrades `build` to `feedback` (prevents unauthorized agent trigger).
+    // Feedback in live mode ignores spoofed Cf-Access-Authenticated-User-Email without a valid JWT.
     const fbRes = await server.request("/__dockyard/feedback", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Dockyard-App-Slug": "demo",
-        "Cf-Access-Authenticated-User-Email": "guest@other.com",
-      },
-      body: JSON.stringify({ title: "Button broken", body: "Cannot click", mode: "build" }),
-    });
-    expect(fbRes.status).toBe(201);
-    expect(createdIssues[0]?.labels).toEqual(["feedback"]);
-
-    // Feedback from owner allows `build`.
-    const ownerFb = await server.request("/__dockyard/feedback", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "X-Dockyard-App-Slug": "demo",
         "Cf-Access-Authenticated-User-Email": "owner@example.dev",
       },
-      body: JSON.stringify({ title: "Add dark toggle", body: "Please", mode: "build" }),
+      body: JSON.stringify({ title: "Spoof attempt", body: "Cannot trigger build", mode: "build" }),
     });
-    expect(ownerFb.status).toBe(201);
-    expect(createdIssues[1]?.labels).toEqual(["feedback", "build"]);
+    expect(fbRes.status).toBe(201);
+    expect(createdIssues[0]?.labels).toEqual(["feedback"]);
+
+    // Global error handler returns JSON { error } instead of plain text 500.
+    const ptErr = await server.request("/api/apps/demo/pentest", {
+      method: "POST",
+      headers: authHeaders,
+    });
+    expect(ptErr.status).toBe(500);
+    const ptBody = (await ptErr.json()) as { error?: string };
+    expect(ptBody.error).toContain("no deployed image");
+
+    // Webhook secret rotation works via PUT /api/settings.
+    const rot = await server.request("/api/settings", {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({ rotateWebhookSecret: true }),
+    });
+    expect(rot.status).toBe(200);
+    const rotJson = (await rot.json()) as { webhookSecret?: string };
+    expect(rotJson.webhookSecret).toMatch(/^whsec_/);
 
     // Webhook rejects unsigned payloads.
     const badWh = await server.request("/api/webhooks/github", {

@@ -2,7 +2,7 @@ import path from "node:path";
 import { CaddyClient } from "./caddy.ts";
 import { CloudflareClient } from "./cloudflare.ts";
 import { Store } from "./db.ts";
-import { reapIdlePreviews } from "./deploy.ts";
+import { reapIdlePreviews, reconcileOnStartup } from "./deploy.ts";
 import { DockerClient } from "./docker.ts";
 import { GitHubClient } from "./github.ts";
 import { SecretBox } from "./secrets.ts";
@@ -41,20 +41,33 @@ const server = createServer({
   dataVolumePrefix,
 });
 
+const deployCtx = {
+  store,
+  secrets,
+  docker,
+  caddy,
+  cloudflare,
+  caddyContainer,
+  dockyardUpstream,
+  controlNetwork,
+  dataVolumePrefix,
+};
+
+// Reconcile routes, Docker app networks, interrupted runs, and cloudflared after restarts/reboots.
+void reconcileOnStartup(deployCtx)
+  .then((res) => {
+    console.log(
+      `Startup reconciliation complete (networks=${res.networksConnected}, caddySynced=${res.caddySynced}, interruptedDeploys=${res.interrupted.deploys})`,
+    );
+  })
+  .catch((err) => {
+    console.error("Startup reconciliation warning:", err instanceof Error ? err.message : err);
+  });
+
 // Auto-sleep idle preview containers every 5 minutes (30m idle TTL).
 setInterval(
   () => {
-    void reapIdlePreviews({
-      store,
-      secrets,
-      docker,
-      caddy,
-      cloudflare,
-      caddyContainer,
-      dockyardUpstream,
-      controlNetwork,
-      dataVolumePrefix,
-    }).catch(() => {});
+    void reapIdlePreviews(deployCtx).catch(() => {});
   },
   5 * 60 * 1000,
 );
