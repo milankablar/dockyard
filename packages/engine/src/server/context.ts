@@ -8,6 +8,7 @@ import {
   type AppYaml,
   auditEvents,
   buildCloudflareDesiredState,
+  buildStarterCiWorkflow,
   CLOUDFLARE_MANAGED_PREFIX,
   type Clock,
   type DockyardDb,
@@ -240,12 +241,13 @@ export function createStarterWorkspace(
     const existingYaml = existsSync(appYamlPath)
       ? parseAppYaml(readFileSync(appYamlPath, "utf8"))
       : null;
+    const resolvedPort = existingYaml?.runtime.port ?? defaultPort;
     const stampedYaml = serializeAppYaml({
       schema: 1,
       name: slug,
       feedback: existingYaml?.feedback ?? true,
       runtime: {
-        port: existingYaml?.runtime.port ?? defaultPort,
+        port: resolvedPort,
         healthcheck: existingYaml?.runtime.healthcheck ?? "/healthz",
         db: effectiveDb,
         memory: existingYaml?.runtime.memory ?? (templateId === "web" ? "128m" : "512m"),
@@ -262,6 +264,13 @@ export function createStarterWorkspace(
       },
     });
     writeFileSync(appYamlPath, stampedYaml, "utf8");
+
+    mkdirSync(join(workspaceDir, ".github", "workflows"), { recursive: true });
+    writeFileSync(
+      join(workspaceDir, ".github", "workflows", "ci.yml"),
+      buildStarterCiWorkflow(slug, resolvedPort),
+      "utf8",
+    );
 
     if (archetype === "game") {
       const indexHtmlPath = join(workspaceDir, "index.html");
@@ -339,6 +348,12 @@ USER bun
 EXPOSE 3000
 CMD ["bun", "run", "/app/server.ts"]
 `,
+    "utf8",
+  );
+  mkdirSync(join(workspaceDir, ".github", "workflows"), { recursive: true });
+  writeFileSync(
+    join(workspaceDir, ".github", "workflows", "ci.yml"),
+    buildStarterCiWorkflow(slug, 3000),
     "utf8",
   );
 }

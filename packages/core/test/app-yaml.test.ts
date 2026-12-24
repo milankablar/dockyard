@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   AppYamlValidationError,
+  buildStarterCiWorkflow,
   DEFAULT_PENTEST_KALI_IMAGE,
   DeployGateSchema,
   isValidAppSlug,
@@ -227,6 +228,16 @@ describe("system config & deploy gate schemas", () => {
     });
     expect(cf.mode).toBe("cloudflare");
     expect(cf.lanDirect).toBe(true);
+    expect(DEFAULT_PENTEST_KALI_IMAGE).toBe("ghcr.io/milankablar/dockyard-scanner:latest");
+    const ciYml = buildStarterCiWorkflow("demo-app", 8080);
+    expect(ciYml).toContain("reusable-gitleaks.yml@v1");
+    expect(ciYml).toContain("reusable-guardrails.yml@v1");
+    expect(ciYml).toContain("reusable-docker-smoke.yml@v1");
+    expect(ciYml).toContain("reusable-auto-merge.yml@v1");
+    expect(ciYml).toContain("app-slug: demo-app");
+    expect(ciYml).toContain("port: 8080");
+    expect(ciYml).not.toContain("@main");
+
     expect(cf.pentestLlmConfig).toEqual({
       enabled: true,
       baseUrl: "http://192.168.3.20:11434/v1",

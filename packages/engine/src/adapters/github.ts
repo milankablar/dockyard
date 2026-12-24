@@ -1,5 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, sep } from "node:path";
 import type {
   Clock,
   GitHubAdapter,
@@ -1054,6 +1056,109 @@ export class RealGitHubAdapter implements GitHubAdapter {
     secret: string,
   ): Promise<boolean> {
     return verifyGitHubWebhookSignature(payload, signatureHeader, secret);
+  }
+
+  /**
+   * Initializes a clean temporary Git repository from `sourceDir`, commits all
+   * scaffolded files as `Dockyard <dockyard@users.noreply.github.com>`, pushes
+   * directly to `refs/heads/<branch>` using an in-memory `GIT_CONFIG_*` HTTP
+   * Authorization header, and deletes the temporary staging copy immediately.
+   * NEVER writes GitHub tokens to `.git/config`, disk, CLI arguments, or logs.
+   */
+  async pushDirectoryToRepo(options: {
+    owner: string;
+    repo: string;
+    branch: string;
+    sourceDir: string;
+    commitMessage?: string;
+  }): Promise<{ commitSha: string }> {
+    const token = await this.getInstallationToken();
+    const basicAuth = encodeBase64Utf8(`x-access-token:${token}`);
+    const cleanUrl = `https://github.com/${encodeURIComponent(options.owner)}/${encodeURIComponent(options.repo)}.git`;
+    const branch = options.branch.trim() || "main";
+    const commitMessage = options.commitMessage?.trim() || "init: scaffold Dockyard starter";
+
+    const gitEnv: Record<string, string | undefined> = {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_AUTHOR_NAME: "Dockyard",
+      GIT_AUTHOR_EMAIL: "dockyard@users.noreply.github.com",
+      GIT_COMMITTER_NAME: "Dockyard",
+      GIT_COMMITTER_EMAIL: "dockyard@users.noreply.github.com",
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+      GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basicAuth}`,
+    };
+
+    const tempRepoDir = mkdtempSync(join(tmpdir(), "dockyard-git-push-"));
+    try {
+      cpSync(options.sourceDir, tempRepoDir, {
+        recursive: true,
+        force: true,
+        filter: (src) =>
+          src !== join(options.sourceDir, ".git") && !src.includes(`${sep}.git${sep}`),
+      });
+
+      const initRes = await this.gitRunner.run(["init", "-b", branch], {
+        cwd: tempRepoDir,
+        env: gitEnv,
+      });
+      if (initRes.exitCode !== 0) {
+        throw new Error(
+          `git init failed for ${options.owner}/${options.repo} (exit ${initRes.exitCode})`,
+        );
+      }
+
+      const addRes = await this.gitRunner.run(["add", "-A"], {
+        cwd: tempRepoDir,
+        env: gitEnv,
+      });
+      if (addRes.exitCode !== 0) {
+        throw new Error(
+          `git add failed for ${options.owner}/${options.repo} (exit ${addRes.exitCode})`,
+        );
+      }
+
+      const commitRes = await this.gitRunner.run(["commit", "-m", commitMessage], {
+        cwd: tempRepoDir,
+        env: gitEnv,
+      });
+      if (commitRes.exitCode !== 0) {
+        throw new Error(
+          `git commit failed for ${options.owner}/${options.repo} (exit ${commitRes.exitCode})`,
+        );
+      }
+
+      const revRes = await this.gitRunner.run(["rev-parse", "HEAD"], {
+        cwd: tempRepoDir,
+        env: gitEnv,
+      });
+      if (revRes.exitCode !== 0) {
+        throw new Error(
+          `git rev-parse HEAD failed for ${options.owner}/${options.repo} (exit ${revRes.exitCode})`,
+        );
+      }
+      const commitSha = revRes.stdout.trim();
+      if (!commitSha) {
+        throw new Error(
+          `git rev-parse HEAD returned empty SHA for ${options.owner}/${options.repo}`,
+        );
+      }
+
+      const pushRes = await this.gitRunner.run(["push", cleanUrl, `HEAD:refs/heads/${branch}`], {
+        cwd: tempRepoDir,
+        env: gitEnv,
+      });
+      if (pushRes.exitCode !== 0) {
+        throw new Error(
+          `git push failed for ${options.owner}/${options.repo} (exit ${pushRes.exitCode})`,
+        );
+      }
+
+      return { commitSha };
+    } finally {
+      rmSync(tempRepoDir, { recursive: true, force: true });
+    }
   }
 
   /**
