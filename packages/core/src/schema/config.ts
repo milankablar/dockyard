@@ -33,6 +33,18 @@ export const HostnameSchema = z
   .toLowerCase()
   .regex(HOSTNAME_REGEX, "Must be a valid hostname or domain name");
 
+export const AGENT_ISSUE_LABEL_REGEX = /^[a-zA-Z0-9_-]{1,40}$/;
+
+export const AgentIssueLabelSchema = z
+  .string()
+  .trim()
+  .min(1, "Agent issue label must not be empty")
+  .max(40, "Agent issue label must be at most 40 characters")
+  .regex(
+    AGENT_ISSUE_LABEL_REGEX,
+    "Agent issue label may only contain letters, numbers, hyphens, and underscores",
+  );
+
 const optionalTrimmedString = z.preprocess((value) => {
   if (typeof value === "string" && value.trim() === "") {
     return undefined;
@@ -97,6 +109,7 @@ export const SystemConfigSchema = z
     domain: HostnameSchema.default("localhost"),
     ownerEmail: z.string().trim().toLowerCase().email("ownerEmail must be a valid email address"),
     defaultDeployGate: DeployGateSchema.default("fast"),
+    agentIssueLabel: AgentIssueLabelSchema.default("agent"),
     lanDirect: z.boolean().default(false),
     cloudflareTeamDomain: optionalTrimmedString.transform((v) => v?.toLowerCase()),
     cloudflareAccountId: optionalTrimmedString,

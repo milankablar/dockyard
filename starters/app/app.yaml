@@ -1,5 +1,6 @@
 schema: 1
 name: my-dockyard-app
+feedback: true
 runtime:
   port: 3000
   healthcheck: /healthz

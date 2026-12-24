@@ -8,6 +8,7 @@ import {
   AgeVault,
   apps,
   deployments,
+  feedbackItems,
   generateTestRsaKeyPair,
   openDatabase,
   signTestCfAccessJwt,
@@ -25,6 +26,7 @@ import {
   getSetupState,
   getSystemConfig,
   mintSetupToken,
+  PublicFeedbackRateLimiter,
   RealCloudflareAdapter,
   RealGitHubAdapter,
   resetSetupState,
@@ -38,7 +40,7 @@ import {
   VAULT_FEEDBACK_API_TOKEN,
   verifySetupToken,
 } from "../src/index.ts";
-import { FakeCaddyAdapter, FakeClock, FakeDockerAdapter } from "./fakes.ts";
+import { FakeAlertAdapter, FakeCaddyAdapter, FakeClock, FakeDockerAdapter } from "./fakes.ts";
 
 // 1x1 transparent PNG base64
 const TINY_PNG_DATA_URL =
@@ -1649,6 +1651,521 @@ describe("Typed Hono RPC Server API", () => {
       });
       expect(sealedRes.status).toBe(410);
 
+      dbHandle.close();
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces hardened public feedback widget/intake security and agent-agnostic Send to Agent issue labeling", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "dockyard-pub-fb-"));
+    try {
+      const dataDir = join(tempRoot, "data");
+      const keysDir = join(tempRoot, "keys");
+      const dbHandle = openDatabase(join(dataDir, "factory.db"));
+      const vault = new AgeVault({
+        vaultPath: join(dataDir, "secrets.enc"),
+        masterKeyPath: join(keysDir, "master.key"),
+      });
+      await vault.ensureInitialized();
+
+      const docker = new FakeDockerAdapter();
+      const caddy = new FakeCaddyAdapter();
+      const alertAdapter = new FakeAlertAdapter();
+      const clock = new FakeClock("2026-12-23T15:00:00.000Z");
+      const nowIso = clock.nowIso();
+
+      await setSettingJson(
+        dbHandle.db,
+        SETTINGS_SETUP_STATE,
+        {
+          ...defaultSetupState(),
+          setupComplete: true,
+          modeSelected: true,
+          recoveryKeyConfirmed: true,
+          preflightPassed: true,
+          completedAt: nowIso,
+        },
+        nowIso,
+      );
+      await setSettingJson(
+        dbHandle.db,
+        SETTINGS_SYSTEM_CONFIG,
+        {
+          ...defaultSystemConfig(),
+          mode: "local",
+          domain: "localhost",
+          ownerEmail: "owner@example.com",
+          alertConfig: {
+            enabled: true,
+            channels: ["webhook"],
+            webhookUrl: "https://hooks.example.com/notify",
+          },
+        },
+        nowIso,
+      );
+
+      // Seed 3 apps: public enabled, gated enabled, and disabled (feedback: false)
+      await dbHandle.db.insert(apps).values([
+        {
+          id: "app_pub",
+          slug: "arcade",
+          repoOwner: "milan",
+          repoName: "arcade",
+          defaultBranch: "main",
+          visibility: "public",
+          workflowMode: "fast",
+          status: "live",
+          customDomain: "arcade.custom.dev",
+          appYamlJson: JSON.stringify({
+            schema: 1,
+            name: "arcade",
+            feedback: true,
+            runtime: { port: 8080, healthcheck: "/healthz", db: "none", memory: "128m" },
+            env: { required: [], optional: [] },
+            access: { default: "public", public_paths: [], protected_paths: [] },
+            template: { id: "web", archetype: "game" },
+          }),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          id: "app_gated",
+          slug: "family-hub",
+          repoOwner: "milan",
+          repoName: "family-hub",
+          defaultBranch: "main",
+          visibility: "gated",
+          workflowMode: "fast",
+          status: "live",
+          appYamlJson: JSON.stringify({
+            schema: 1,
+            name: "family-hub",
+            feedback: true,
+            runtime: { port: 3000, healthcheck: "/healthz", db: "none", memory: "256m" },
+            env: { required: [], optional: [] },
+            access: { default: "gated", public_paths: [], protected_paths: [] },
+            template: { id: "app", archetype: "tool" },
+          }),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          id: "app_disabled",
+          slug: "legacy-site",
+          repoOwner: "milan",
+          repoName: "legacy-site",
+          defaultBranch: "main",
+          visibility: "public",
+          workflowMode: "fast",
+          status: "live",
+          appYamlJson: JSON.stringify({
+            schema: 1,
+            name: "legacy-site",
+            feedback: false,
+            runtime: { port: 8080, healthcheck: "/healthz", db: "none", memory: "128m" },
+            env: { required: [], optional: [] },
+            access: { default: "public", public_paths: [], protected_paths: [] },
+            template: { id: "web", archetype: "website" },
+          }),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ]);
+
+      const ghKeyPair = generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      const createdGitHubIssues: Array<{
+        owner: string;
+        repo: string;
+        title: string;
+        body: string;
+        labels: string[];
+      }> = [];
+      let nextIssueNum = 10;
+
+      const github = new RealGitHubAdapter({
+        getCredentials: async () => ({
+          appId: "99999",
+          privateKeyPem: String(ghKeyPair.privateKey),
+        }),
+        clock,
+        fetchFn: (async (url: string | URL, init?: RequestInit) => {
+          const u = String(url);
+          if (u.endsWith("/app/installations")) {
+            return Response.json([{ id: 42, account: { login: "milan" } }], { status: 200 });
+          }
+          if (u.endsWith("/app/installations/42/access_tokens")) {
+            return Response.json(
+              {
+                token: "ghs_test_install_tok",
+                expires_at: new Date(clock.now().getTime() + 3600_000).toISOString(),
+              },
+              { status: 201 },
+            );
+          }
+          const issueMatch = /\/repos\/([^/]+)\/([^/]+)\/issues$/.exec(u);
+          if (issueMatch && (init?.method ?? "GET").toUpperCase() === "POST") {
+            const payload = JSON.parse(String(init?.body ?? "{}")) as {
+              title: string;
+              body: string;
+              labels?: string[];
+            };
+            const owner = issueMatch[1] ?? "";
+            const repo = issueMatch[2] ?? "";
+            createdGitHubIssues.push({
+              owner,
+              repo,
+              title: payload.title,
+              body: payload.body,
+              labels: payload.labels ?? [],
+            });
+            const num = nextIssueNum++;
+            return Response.json(
+              { number: num, html_url: `https://github.com/${owner}/${repo}/issues/${num}` },
+              { status: 201 },
+            );
+          }
+          return Response.json({}, { status: 200 });
+        }) as typeof fetch,
+      });
+
+      const deployEngine = new DeployEngine({
+        db: dbHandle.db,
+        vault,
+        docker,
+        caddy,
+        clock,
+        config: { mode: "local", domain: "localhost", dataDir },
+      });
+
+      const rateLimiter = new PublicFeedbackRateLimiter({
+        maxPerIp: 5,
+        ipWindowMs: 15 * 60 * 1000,
+        maxPerApp: 30,
+        appWindowMs: 60 * 60 * 1000,
+      });
+
+      const { app } = createDockyardServer({
+        db: dbHandle.db,
+        vault,
+        docker,
+        caddy,
+        deployEngine,
+        github,
+        alertAdapter,
+        clock,
+        dataDir,
+        keysDir,
+        publicFeedbackRateLimiter: rateLimiter,
+        publicFeedbackMaxOpenPerApp: 8,
+      });
+
+      // 1. GET /public/feedback.js returns compact closed Shadow DOM JS widget
+      const widgetRes = await app.request("/public/feedback.js");
+      expect(widgetRes.status).toBe(200);
+      expect(widgetRes.headers.get("content-type")).toBe("application/javascript; charset=utf-8");
+      expect(widgetRes.headers.get("cache-control")).toBe("public, max-age=300");
+      const widgetJs = await widgetRes.text();
+      expect(widgetJs).toContain('attachShadow({ mode: "closed" })');
+      expect(widgetJs).toContain("window.dockyardFeedback");
+      expect(widgetJs).toContain("data-mode");
+      expect(widgetJs).toContain("/__dockyard/feedback");
+      expect(Buffer.byteLength(widgetJs, "utf8")).toBeLessThan(10 * 1024);
+      // Must parse as syntactically valid JavaScript
+      expect(() => new Function(widgetJs)).not.toThrow();
+
+      // 2. Reject unknown host and disabled app (404), ignoring any body.appSlug
+      const unknownHostRes = await app.request("/public/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Dockyard-App-Host": "unknown.localhost",
+        },
+        body: JSON.stringify({ appSlug: "arcade", title: "Hi", body: "Body" }),
+      });
+      expect(unknownHostRes.status).toBe(404);
+
+      const disabledAppRes = await app.request("/public/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Dockyard-App-Host": "legacy-site.localhost",
+        },
+        body: JSON.stringify({ appSlug: "arcade", title: "Hi", body: "Body" }),
+      });
+      expect(disabledAppRes.status).toBe(404);
+
+      // 3. Reject > 16 KB payload (413) and non-JSON multipart upload (415)
+      const hugeRes = await app.request("/public/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Dockyard-App-Host": "arcade.localhost",
+        },
+        body: JSON.stringify({ title: "Big", body: "x".repeat(17 * 1024) }),
+      });
+      expect(hugeRes.status).toBe(413);
+
+      const multipartRes = await app.request("/public/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "multipart/form-data; boundary=---abc",
+          "X-Dockyard-App-Host": "arcade.localhost",
+        },
+        body: "-----abc--",
+      });
+      expect(multipartRes.status).toBe(415);
+
+      // 4. Reject javascript: XSS and foreign-host pageUrl (400)
+      const xssUrlRes = await app.request("/public/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Dockyard-App-Host": "arcade.localhost",
+        },
+        body: JSON.stringify({
+          title: "XSS attempt",
+          body: "Trying script URL",
+          pageUrl: "javascript:alert(1)",
+        }),
+      });
+      expect(xssUrlRes.status).toBe(400);
+
+      const foreignUrlRes = await app.request("/public/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Dockyard-App-Host": "arcade.localhost",
+        },
+        body: JSON.stringify({
+          title: "Foreign URL",
+          body: "Different domain",
+          pageUrl: "https://evil.example/phish",
+        }),
+      });
+      expect(foreignUrlRes.status).toBe(400);
+
+      // 5. Honeypot silent drop -> 200 { ok: true } with ZERO DB rows written
+      const hpRes = await app.request("/public/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Dockyard-App-Host": "arcade.localhost",
+          "CF-Connecting-IP": "198.51.100.5",
+        },
+        body: JSON.stringify({
+          title: "Buy cheap links",
+          body: "Spam message",
+          website: "https://spammer.example",
+        }),
+      });
+      expect(hpRes.status).toBe(200);
+      expect(await hpRes.json()).toEqual({ ok: true });
+      expect(await dbHandle.db.query.feedbackItems.findMany()).toHaveLength(0);
+
+      // 6. Valid public submission -> 201, kind="public", status="open", githubIssueNumber=null,
+      //    anonymous@public (ignores spoofed X-Dockyard-User-Email on public app), NEVER calls GitHub!
+      const pubRes = await app.request("/public/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Dockyard-App-Host": "arcade.custom.dev",
+          "CF-Connecting-IP": "203.0.113.10",
+          "X-Dockyard-User-Email": "spoofed@evil.example",
+        },
+        body: JSON.stringify({
+          title: "Level 3 jump feels floaty",
+          body: "Gravity seems slightly lower on mobile Safari.",
+          pageUrl: "https://arcade.custom.dev/play?level=3",
+        }),
+      });
+      expect(pubRes.status).toBe(201);
+      const pubJson = (await pubRes.json()) as { ok: boolean; id: string };
+      expect(pubJson.ok).toBe(true);
+      expect(createdGitHubIssues).toHaveLength(0);
+      expect(alertAdapter.alerts.length).toBeGreaterThanOrEqual(1);
+
+      const savedPublic = await dbHandle.db.query.feedbackItems.findFirst({
+        where: (t, { eq }) => eq(t.id, pubJson.id),
+      });
+      expect(savedPublic?.kind).toBe("public");
+      expect(savedPublic?.status).toBe("open");
+      expect(savedPublic?.githubIssueNumber).toBeNull();
+      expect(savedPublic?.authorEmail).toBe("anonymous@public");
+      expect(savedPublic?.pageUrl).toBe("https://arcade.custom.dev/play?level=3");
+
+      // 7. Gated app with verified X-Dockyard-User-Email preserves authenticated member email, still NEVER creates GitHub issue
+      const gatedRes = await app.request("/public/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Dockyard-App-Host": "family-hub.localhost",
+          "X-Forwarded-For": "203.0.113.20, 10.0.0.1",
+          "X-Dockyard-User-Email": "sister@example.com",
+        },
+        body: JSON.stringify({
+          title: "Add photo search",
+          body: "Would love filtering by year.",
+          pageUrl: "http://family-hub.localhost/albums",
+        }),
+      });
+      expect(gatedRes.status).toBe(201);
+      const gatedJson = (await gatedRes.json()) as { id: string };
+      const savedGated = await dbHandle.db.query.feedbackItems.findFirst({
+        where: (t, { eq }) => eq(t.id, gatedJson.id),
+      });
+      expect(savedGated?.kind).toBe("public");
+      expect(savedGated?.authorEmail).toBe("sister@example.com");
+      expect(savedGated?.githubIssueNumber).toBeNull();
+      expect(createdGitHubIssues).toHaveLength(0);
+
+      // 8. Per-IP sliding-window rate limit (5 / 15m): 4 more from 203.0.113.10 succeed, 6th -> 429
+      for (let i = 0; i < 4; i++) {
+        const okRes = await app.request("/public/feedback", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Dockyard-App-Host": "arcade.localhost",
+            "CF-Connecting-IP": "203.0.113.10",
+          },
+          body: JSON.stringify({ title: `Note ${i}`, body: `Body ${i}` }),
+        });
+        expect(okRes.status).toBe(201);
+      }
+
+      const limitedRes = await app.request("/public/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Dockyard-App-Host": "arcade.localhost",
+          "CF-Connecting-IP": "203.0.113.10",
+        },
+        body: JSON.stringify({ title: "Too fast", body: "6th request" }),
+      });
+      expect(limitedRes.status).toBe(429);
+      expect(Number(limitedRes.headers.get("retry-after"))).toBeGreaterThan(0);
+
+      // Advance clock past 15m window -> succeeds again
+      clock.advanceMs(15 * 60 * 1000 + 1000);
+      const afterWindowRes = await app.request("/public/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Dockyard-App-Host": "arcade.localhost",
+          "CF-Connecting-IP": "203.0.113.10",
+        },
+        body: JSON.stringify({ title: "After cooldown", body: "Allowed again" }),
+      });
+      expect(afterWindowRes.status).toBe(201);
+
+      // Storage cap (configured to 8 for this test): 2 more succeed (total 8), 9th -> 429
+      for (let i = 0; i < 2; i++) {
+        const capOk = await app.request("/public/feedback", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Dockyard-App-Host": "arcade.localhost",
+            "CF-Connecting-IP": `203.0.113.${50 + i}`,
+          },
+          body: JSON.stringify({ title: `Fill ${i}`, body: `Fill body ${i}` }),
+        });
+        expect(capOk.status).toBe(201);
+      }
+      const capExceeded = await app.request("/public/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Dockyard-App-Host": "arcade.localhost",
+          "CF-Connecting-IP": "203.0.113.99",
+        },
+        body: JSON.stringify({ title: "Overflow", body: "Should hit storage cap" }),
+      });
+      expect(capExceeded.status).toBe(429);
+      expect(createdGitHubIssues).toHaveLength(0);
+
+      // 9. Authenticated HQ "Send to Agent" uses configurable agentIssueLabel (default "agent")
+      const listDefaultRes = await app.request("/api/feedback");
+      expect(listDefaultRes.status).toBe(200);
+      const listDefaultJson = (await listDefaultRes.json()) as {
+        items: Array<{ id: string }>;
+        agentIssueLabel: string;
+      };
+      expect(listDefaultJson.agentIssueLabel).toBe("agent");
+
+      // Promote public inbox item via PATCH /api/feedback/:id { sendToAgent: true }
+      const promoteRes = await app.request(`/api/feedback/${pubJson.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sendToAgent: true }),
+      });
+      expect(promoteRes.status).toBe(200);
+      const promoted = (await promoteRes.json()) as {
+        ok: boolean;
+        item: { status: string; githubIssueNumber: number | null };
+      };
+      expect(promoted.item.status).toBe("in_progress");
+      expect(promoted.item.githubIssueNumber).toBe(10);
+      expect(createdGitHubIssues).toHaveLength(1);
+      expect(createdGitHubIssues[0]?.labels).toEqual(["public", "agent"]);
+      expect(createdGitHubIssues[0]?.body).toContain("https://arcade.custom.dev/play?level=3");
+
+      // 10. Update agentIssueLabel via PATCH /api/system/settings and verify POST /api/feedback { sendToAgent: true }
+      const patchSettingsRes = await app.request("/api/system/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agentIssueLabel: "coding-agent" }),
+      });
+      expect(patchSettingsRes.status).toBe(200);
+      const patchSettingsJson = (await patchSettingsRes.json()) as {
+        config: { agentIssueLabel: string };
+      };
+      expect(patchSettingsJson.config.agentIssueLabel).toBe("coding-agent");
+
+      const listUpdatedRes = await app.request("/api/feedback");
+      expect(((await listUpdatedRes.json()) as { agentIssueLabel: string }).agentIssueLabel).toBe(
+        "coding-agent",
+      );
+
+      const createAgentRes = await app.request("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          appSlug: "arcade",
+          kind: "bug",
+          title: "Fix audio unlock on iOS",
+          body: "Resume AudioContext on pointerdown.",
+          sendToAgent: true,
+        }),
+      });
+      expect(createAgentRes.status).toBe(201);
+      const createdAgentJson = (await createAgentRes.json()) as {
+        item: { githubIssueNumber: number | null; status: string };
+      };
+      expect(createdAgentJson.item.githubIssueNumber).toBe(11);
+      expect(createdAgentJson.item.status).toBe("in_progress");
+      expect(createdGitHubIssues).toHaveLength(2);
+      expect(createdGitHubIssues[1]?.labels).toEqual(["bug", "coding-agent"]);
+
+      // Deduplicates labels when kind === agentIssueLabel
+      const dedupeRes = await app.request("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          appSlug: "arcade",
+          kind: "coding-agent",
+          title: "Dedupe check",
+          body: "Label should not duplicate.",
+          sendToAgent: true,
+        }),
+      });
+      expect(dedupeRes.status).toBe(201);
+      expect(createdGitHubIssues[2]?.labels).toEqual(["coding-agent"]);
+
+      void feedbackItems;
       dbHandle.close();
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });

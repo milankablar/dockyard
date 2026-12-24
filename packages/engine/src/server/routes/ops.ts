@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import {
+  AgentIssueLabelSchema,
   apps,
   DeployGateSchema,
   HostnameSchema,
@@ -30,6 +31,7 @@ const UpdateSettingsSchema = z.object({
   domain: HostnameSchema.optional(),
   defaultDeployGate: DeployGateSchema.optional(),
   defaultWorkflowMode: DeployGateSchema.optional(),
+  agentIssueLabel: AgentIssueLabelSchema.optional(),
   lanDirect: z.boolean().optional(),
   ownerEmail: z.string().trim().toLowerCase().email().optional(),
   pentestLlmConfig: z
@@ -144,6 +146,7 @@ export function createSystemRoutes(ctx: ServerContext) {
         ownerEmail: nextOwnerEmail,
         defaultDeployGate:
           body.defaultDeployGate ?? body.defaultWorkflowMode ?? current.defaultDeployGate,
+        agentIssueLabel: body.agentIssueLabel ?? current.agentIssueLabel,
         lanDirect: body.lanDirect ?? current.lanDirect,
         pentestLlmConfig: body.pentestLlmConfig
           ? { ...current.pentestLlmConfig, ...body.pentestLlmConfig }

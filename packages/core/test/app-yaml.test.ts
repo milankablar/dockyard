@@ -18,6 +18,7 @@ describe("app.yaml schema & parser", () => {
     const spec = parseAppYaml("schema: 1\n");
     expect(spec).toEqual({
       schema: 1,
+      feedback: false,
       runtime: {
         port: 3000,
         healthcheck: "/healthz",
@@ -38,6 +39,15 @@ describe("app.yaml schema & parser", () => {
         archetype: "custom",
       },
     });
+  });
+
+  it("supports opt-in feedback: true and defaults to false", () => {
+    const disabled = parseAppYaml("schema: 1\nname: legacy-app\n");
+    expect(disabled.feedback).toBe(false);
+
+    const enabled = parseAppYaml("schema: 1\nname: new-app\nfeedback: true\n");
+    expect(enabled.feedback).toBe(true);
+    expect(parseAppYaml(serializeAppYaml(enabled)).feedback).toBe(true);
   });
 
   it("parses full app.yaml, normalizes paths/env, and round-trips cleanly", () => {
@@ -144,10 +154,34 @@ describe("system config & deploy gate schemas", () => {
     expect(local.domain).toBe("localhost");
     expect(local.ownerEmail).toBe("owner@example.com");
     expect(local.defaultDeployGate).toBe("fast");
+    expect(local.agentIssueLabel).toBe("agent");
     expect(local.pentestLlmConfig).toEqual({
       enabled: false,
       kaliImage: DEFAULT_PENTEST_KALI_IMAGE,
     });
+
+    // Custom agentIssueLabel validates allowed charset and bounds
+    const customLabel = parseSystemConfig({
+      mode: "local",
+      ownerEmail: "owner@example.com",
+      agentIssueLabel: "bot_queue-1",
+    });
+    expect(customLabel.agentIssueLabel).toBe("bot_queue-1");
+
+    expect(() =>
+      parseSystemConfig({
+        mode: "local",
+        ownerEmail: "owner@example.com",
+        agentIssueLabel: "has spaces",
+      }),
+    ).toThrow();
+    expect(() =>
+      parseSystemConfig({
+        mode: "local",
+        ownerEmail: "owner@example.com",
+        agentIssueLabel: "a".repeat(41),
+      }),
+    ).toThrow();
 
     // Legacy DB rows storing defaultWorkflowMode ("maker" | "pro") and remotePentestEnabled upgrade seamlessly
     const migratedMaker = parseSystemConfig({

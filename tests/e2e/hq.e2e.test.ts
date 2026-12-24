@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,6 +16,7 @@ import {
   createDockyardServer,
   DeployEngine,
   mintSetupToken,
+  RealGitHubAdapter,
 } from "../../packages/engine/src/index.ts";
 import {
   FakeAlertAdapter,
@@ -42,6 +44,12 @@ describe("Dockyard HQ Web App & PWA — Streamlined Playwright E2E", () => {
   let deployEngine: DeployEngine | null = null;
   let clock: FakeClock | null = null;
   let browser: Browser | null = null;
+  const createdGitHubIssues: Array<{
+    owner: string;
+    repo: string;
+    title: string;
+    labels: string[];
+  }> = [];
 
   beforeAll(async () => {
     if (!existsSync(join(HQ_DIST_DIR, "index.html"))) {
@@ -86,12 +94,76 @@ describe("Dockyard HQ Web App & PWA — Streamlined Playwright E2E", () => {
     const minted = await mintSetupToken(dbHandle.db, clock, 60);
     setupToken = minted.token;
 
+    const ghKeyPair = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    let nextIssueNum = 1;
+    const github = new RealGitHubAdapter({
+      getCredentials: async () => ({
+        appId: "55555",
+        privateKeyPem: String(ghKeyPair.privateKey),
+      }),
+      clock,
+      fetchFn: (async (url: string | URL, init?: RequestInit) => {
+        const u = String(url);
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (u.endsWith("/app/installations")) {
+          return Response.json([{ id: 7, account: { login: "milan" } }], { status: 200 });
+        }
+        if (u.endsWith("/app/installations/7/access_tokens")) {
+          return Response.json(
+            {
+              token: "ghs_e2e_token",
+              expires_at: new Date((clock?.now().getTime() ?? Date.now()) + 3600_000).toISOString(),
+            },
+            { status: 201 },
+          );
+        }
+        if (u.endsWith("/repos/milan/existing-tool") && method === "GET") {
+          return Response.json({
+            owner: { login: "milan" },
+            name: "existing-tool",
+            default_branch: "main",
+            private: true,
+            html_url: "https://github.com/milan/existing-tool",
+          });
+        }
+        if (u.includes("/contents/app.yaml")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        const issueMatch = /\/repos\/([^/]+)\/([^/]+)\/issues$/.exec(u);
+        if (issueMatch && method === "POST") {
+          const payload = JSON.parse(String(init?.body ?? "{}")) as {
+            title: string;
+            labels?: string[];
+          };
+          const owner = issueMatch[1] ?? "";
+          const repo = issueMatch[2] ?? "";
+          createdGitHubIssues.push({
+            owner,
+            repo,
+            title: payload.title,
+            labels: payload.labels ?? [],
+          });
+          const num = nextIssueNum++;
+          return Response.json(
+            { number: num, html_url: `https://github.com/${owner}/${repo}/issues/${num}` },
+            { status: 201 },
+          );
+        }
+        return Response.json({}, { status: 200 });
+      }) as typeof fetch,
+    });
+
     const { app } = createDockyardServer({
       db: dbHandle.db,
       vault,
       docker,
       caddy,
       deployEngine,
+      github,
       alertAdapter,
       clock,
       dataDir,
@@ -516,21 +588,6 @@ describe("Dockyard HQ Web App & PWA — Streamlined Playwright E2E", () => {
     desktopPage.on("pageerror", (err) => desktopErrs.pageErrors.push(err.message));
 
     try {
-      await desktopPage.goto(`${baseUrl}/feedback`);
-      await desktopPage.getByTestId("new-feedback-button").click();
-      await desktopPage.getByTestId("feedback-title-input").fill("Polish high-score table");
-      await desktopPage
-        .getByTestId("feedback-body-input")
-        .fill("Align score numbers in monospace on desktop and mobile.");
-      await desktopPage.getByTestId("feedback-submit-button").click();
-      await desktopPage.getByText("Polish high-score table").waitFor({ state: "visible" });
-
-      await desktopPage
-        .locator("[data-testid^='feedback-status-']")
-        .first()
-        .selectOption("in_progress");
-      await desktopPage.getByText("Feedback marked as in progress.").waitFor({ state: "visible" });
-
       // Legacy /doctor redirects cleanly to /settings#health with all 3 Settings sections visible
       await desktopPage.goto(`${baseUrl}/doctor`);
       await desktopPage.waitForURL(/\/settings#health/);
@@ -543,6 +600,80 @@ describe("Dockyard HQ Web App & PWA — Streamlined Playwright E2E", () => {
       expect(healthText).toContain("docker");
       expect(healthText).toContain("caddy");
       expect(healthText).toContain("vault");
+
+      // Update Agent Issue Label in Settings and verify persistence
+      const labelInput = desktopPage.getByTestId("settings-agent-issue-label");
+      await labelInput.waitFor({ state: "visible" });
+      expect(await labelInput.inputValue()).toBe("agent");
+      await labelInput.fill("ai-worker");
+      await desktopPage.getByTestId("save-settings-button").click();
+      await desktopPage.getByText("Settings saved.").waitFor({ state: "visible" });
+
+      // Enable feedback on existing-tool and submit a public widget item
+      if (dbHandle) {
+        dbHandle.sqlite.query("UPDATE apps SET app_yaml_json = ? WHERE slug = ?").run(
+          JSON.stringify({
+            schema: 1,
+            name: "existing-tool",
+            feedback: true,
+            runtime: { port: 3000, healthcheck: "/healthz", db: "none", memory: "256m" },
+            env: { required: [], optional: [] },
+            access: { default: "public", public_paths: [], protected_paths: [] },
+            template: { id: "app", archetype: "tool" },
+          }),
+          "existing-tool",
+        );
+      }
+      const pubFbRes = await fetch(`${baseUrl}/public/feedback`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Dockyard-App-Host": "existing-tool.localhost",
+        },
+        body: JSON.stringify({
+          title: "Public button contrast",
+          body: "Increase contrast on dark mode footer.",
+          pageUrl: "http://existing-tool.localhost/",
+        }),
+      });
+      expect(pubFbRes.status).toBe(201);
+      const pubFbBody = (await pubFbRes.json()) as { id: string };
+
+      await desktopPage.goto(`${baseUrl}/feedback`);
+      await desktopPage.getByText("Public button contrast").waitFor({ state: "visible" });
+
+      // 1-click "Send to Agent" on the public item creates labeled GitHub Issue using configured "ai-worker"
+      await desktopPage.getByTestId(`feedback-send-to-agent-${pubFbBody.id}`).click();
+      await desktopPage
+        .getByText("Sent to agent (label: ai-worker).")
+        .waitFor({ state: "visible" });
+      await desktopPage.getByText("Issue #1").waitFor({ state: "visible" });
+      expect(createdGitHubIssues).toEqual([
+        {
+          owner: "milan",
+          repo: "existing-tool",
+          title: "Public button contrast",
+          labels: ["public", "ai-worker"],
+        },
+      ]);
+
+      // Create new feedback via modal showing configured label & Send to Agent checkbox
+      await desktopPage.getByTestId("new-feedback-button").click();
+      await desktopPage.getByTestId("feedback-app-select").selectOption("existing-tool");
+      await desktopPage.getByTestId("feedback-title-input").fill("Polish high-score table");
+      await desktopPage
+        .getByTestId("feedback-body-input")
+        .fill("Align score numbers in monospace on desktop and mobile.");
+      await desktopPage.getByTestId("feedback-send-to-agent-checkbox").check();
+      await desktopPage.getByTestId("feedback-submit-button").click();
+      await desktopPage.getByText("Polish high-score table").waitFor({ state: "visible" });
+      await desktopPage.getByText("Issue #2").waitFor({ state: "visible" });
+      expect(createdGitHubIssues[1]).toEqual({
+        owner: "milan",
+        repo: "existing-tool",
+        title: "Polish high-score table",
+        labels: ["feedback", "ai-worker"],
+      });
 
       // Verify CLI Auth page loads cleanly
       await desktopPage.goto(`${baseUrl}/cli-auth`);

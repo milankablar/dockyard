@@ -1,6 +1,8 @@
 import {
+  Bot,
   Code2,
   ExternalLink,
+  Globe,
   Image as ImageIcon,
   Inbox,
   MessageSquare,
@@ -33,6 +35,7 @@ const STATUS_FILTERS = [
 
 export function FeedbackPage() {
   const [items, setItems] = useState<FeedbackItem[]>([]);
+  const [agentIssueLabel, setAgentIssueLabel] = useState<string>("agent");
   const [apps, setApps] = useState<AppSummary[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [loading, setLoading] = useState(true);
@@ -52,6 +55,7 @@ export function FeedbackPage() {
   const [newTitle, setNewTitle] = useState("");
   const [newBody, setNewBody] = useState("");
   const [newPageUrl, setNewPageUrl] = useState("");
+  const [newSendToAgent, setNewSendToAgent] = useState(false);
   const [newScreenshotDataUrl, setNewScreenshotDataUrl] = useState<string | undefined>(undefined);
   const [newScreenshotName, setNewScreenshotName] = useState<string | null>(null);
 
@@ -63,6 +67,9 @@ export function FeedbackPage() {
         api.listApps().catch(() => ({ fetchedAt: "", apps: [] })),
       ]);
       setItems(fbRes.items);
+      if (fbRes.agentIssueLabel) {
+        setAgentIssueLabel(fbRes.agentIssueLabel);
+      }
       setApps(appsRes.apps);
       if (!newAppSlug && appsRes.apps[0]) {
         setNewAppSlug(appsRes.apps[0].slug);
@@ -111,14 +118,21 @@ export function FeedbackPage() {
         body: newBody.trim(),
         pageUrl: newPageUrl.trim() || undefined,
         screenshotDataUrl: newScreenshotDataUrl,
+        createGitHubIssue: newSendToAgent,
+        sendToAgent: newSendToAgent,
       });
       setNewTitle("");
       setNewBody("");
       setNewPageUrl("");
+      setNewSendToAgent(false);
       setNewScreenshotDataUrl(undefined);
       setNewScreenshotName(null);
       setShowNewModal(false);
-      setNotice("Feedback submitted to inbox.");
+      setNotice(
+        newSendToAgent
+          ? `Feedback submitted and sent to agent (label: ${agentIssueLabel}).`
+          : "Feedback submitted to inbox.",
+      );
       await loadData();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to submit feedback.");
@@ -139,6 +153,20 @@ export function FeedbackPage() {
       await loadData();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to update status.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSendToAgent = async (id: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.updateFeedback(id, { sendToAgent: true });
+      setNotice(`Sent to agent (label: ${agentIssueLabel}).`);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to send feedback to agent.");
     } finally {
       setBusy(false);
     }
@@ -253,7 +281,14 @@ export function FeedbackPage() {
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <Badge tone={statusTone}>{item.status.replace("_", " ")}</Badge>
-                      <Badge tone="neutral">{item.kind}</Badge>
+                      {item.kind === "public" ? (
+                        <Badge tone="indigo">
+                          <Globe className="h-3 w-3" />
+                          <span>public</span>
+                        </Badge>
+                      ) : (
+                        <Badge tone="neutral">{item.kind}</Badge>
+                      )}
                       {item.appSlug && (
                         <Link
                           to={`/apps/${item.appSlug}`}
@@ -286,7 +321,20 @@ export function FeedbackPage() {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {item.status === "open" && !item.githubIssueNumber && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={busy}
+                        title={`Open GitHub Issue labeled "${agentIssueLabel}"`}
+                        data-testid={`feedback-send-to-agent-${item.id}`}
+                        onClick={() => void handleSendToAgent(item.id)}
+                      >
+                        <Bot className="h-3.5 w-3.5 text-sky-400" />
+                        <span>Send to Agent</span>
+                      </Button>
+                    )}
                     <Select
                       aria-label={`Status for ${item.title}`}
                       data-testid={`feedback-status-${item.id}`}
@@ -499,6 +547,20 @@ export function FeedbackPage() {
               />
             </label>
           </div>
+
+          <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-800 bg-[#090d16] px-3 py-2.5 text-xs text-slate-300">
+            <input
+              type="checkbox"
+              data-testid="feedback-send-to-agent-checkbox"
+              checked={newSendToAgent}
+              onChange={(e) => setNewSendToAgent(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-600 accent-sky-500"
+            />
+            <span>
+              Create GitHub Issue &amp; Send to Agent (
+              <span className="font-mono text-sky-300">{agentIssueLabel}</span>)
+            </span>
+          </label>
 
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="ghost" onClick={() => setShowNewModal(false)}>

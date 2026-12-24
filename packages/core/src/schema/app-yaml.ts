@@ -176,6 +176,7 @@ export const AppYamlSchema = z.object({
     errorMap: () => ({ message: "app.yaml must declare 'schema: 1'" }),
   }),
   name: AppSlugSchema.optional(),
+  feedback: z.boolean().default(false),
   runtime: AppRuntimeSchema.default({}),
   env: AppEnvSchema.default({}),
   access: AppAccessSchema.default({}),
@@ -183,6 +184,7 @@ export const AppYamlSchema = z.object({
 });
 
 export type AppYaml = z.infer<typeof AppYamlSchema>;
+export type AppYamlInput = z.input<typeof AppYamlSchema>;
 export type AppAccessSpec = z.infer<typeof AppAccessSchema>;
 export type AppRuntimeSpec = z.infer<typeof AppRuntimeSchema>;
 
@@ -259,7 +261,7 @@ export function parseAppYaml(yamlText: string): AppYaml {
   return result.data;
 }
 
-export function serializeAppYaml(spec: AppYaml): string {
+export function serializeAppYaml(spec: AppYamlInput): string {
   const validated = AppYamlSchema.parse(spec);
   return stringifyYaml(validated, {
     indent: 2,

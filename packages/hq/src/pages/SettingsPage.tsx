@@ -40,6 +40,7 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
   // Section 1: Connections & Defaults
   const [ownerEmail, setOwnerEmail] = useState("");
   const [defaultDeployGate, setDefaultDeployGate] = useState<DeployGate>("fast");
+  const [agentIssueLabel, setAgentIssueLabel] = useState("agent");
   const [lanDirect, setLanDirect] = useState(false);
 
   // Section 2: Security Scanner (Kali + LLM API)
@@ -88,6 +89,7 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
       const cfg = sRes.config;
       setOwnerEmail(cfg.ownerEmail);
       setDefaultDeployGate(cfg.defaultDeployGate);
+      setAgentIssueLabel(cfg.agentIssueLabel ?? "agent");
       setLanDirect(cfg.lanDirect);
 
       setLlmEnabled(cfg.pentestLlmConfig.enabled);
@@ -135,6 +137,7 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
       await api.updateSettings({
         ownerEmail: ownerEmail.trim(),
         defaultDeployGate,
+        agentIssueLabel: agentIssueLabel.trim() || "agent",
         lanDirect,
         pentestLlmConfig: {
           enabled: llmEnabled,
@@ -371,6 +374,28 @@ export function SettingsPage({ onConfigUpdated }: { onConfigUpdated: () => Promi
                 <option value="proper">Proper (PR previews + green CI required)</option>
               </Select>
             </div>
+          </div>
+
+          <div className="max-w-md">
+            <label
+              htmlFor="settings-agent-issue-label"
+              className="mb-1 block text-xs text-slate-300"
+            >
+              Agent Issue Label
+            </label>
+            <Input
+              id="settings-agent-issue-label"
+              data-testid="settings-agent-issue-label"
+              value={agentIssueLabel}
+              onChange={(e) => setAgentIssueLabel(e.target.value)}
+              placeholder="agent"
+              maxLength={40}
+              className="font-mono text-xs"
+            />
+            <p className="mt-1 text-[11px] text-slate-500">
+              GitHub Issue label applied when clicking &apos;Send to Agent&apos; in Feedback
+              (watched by your coding agent on any dev machine).
+            </p>
           </div>
 
           {/* GitHub App & Recovery Key Status Row */}

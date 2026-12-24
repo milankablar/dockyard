@@ -17,3 +17,9 @@ export * from "./runtime/sqlite-backup.ts";
 export * from "./server/app.ts";
 export * from "./server/auth.ts";
 export * from "./server/index.ts";
+export {
+  PUBLIC_FEEDBACK_MAX_BYTES,
+  PUBLIC_FEEDBACK_MAX_OPEN_PER_APP,
+  PublicFeedbackRateLimiter,
+  type PublicFeedbackRateLimiterOptions,
+} from "./server/routes/feedback.ts";

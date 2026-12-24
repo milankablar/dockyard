@@ -13,6 +13,7 @@ Build fast, tactile browser games that ship in seconds on **Dockyard**.
 - **Asset budget**: target < 5 MB initial load and < 1.5s Time-to-First-Playable.
 - **Healthcheck**: keep \`GET /healthz\` returning \`200 {"ok":true,"sha":"..."}\`.
 - **Multiplayer & saves**: use \`--app --ws --db\`, store SQLite WAL in \`/data/app.db\`, and read \`X-Dockyard-User-Email\` / \`X-Dockyard-User-Role\`.
+- **Built-in feedback**: keep \`feedback: true\` in \`app.yaml\` and open the widget from your game's menu/footer via \`window.dockyardFeedback?.open()\` (script uses \`data-mode="manual"\` so no floating pill blocks the canvas).
 `,
   app: `# Full-Stack Personal App Craft Guide
 
@@ -22,6 +23,7 @@ Build crisp, low-maintenance personal and small-team web apps for **Dockyard**.
 - **SQLite WAL in \`/data\`**: set \`runtime.db: sqlite\` in \`app.yaml\`, open \`/data/app.db\` with \`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;\`, and close cleanly on \`SIGTERM\`.
 - **Lean runtime image**: keep React, Vite, Tailwind, TypeScript, Biome, and Playwright strictly inside \`devDependencies\`.
 - **Dual-viewport quality bar**: verify \`1280x800\` desktop and \`390x844\` mobile with zero horizontal overflow and zero console errors.
+- **Built-in feedback**: keep \`feedback: true\` in \`app.yaml\` to enable \`/__dockyard/feedback.js\`, or trigger the modal programmatically with \`window.dockyardFeedback?.open()\`.
 `,
   custom: `# Custom Polyglot Stack Craft Guide
 
@@ -105,6 +107,7 @@ function scaffoldWebStarter(targetDir: string, opts: NewCommandOptions): string[
   const appYaml = serializeAppYaml({
     schema: 1,
     name: opts.slug,
+    feedback: true,
     runtime: {
       port: 8080,
       healthcheck: "/healthz",
@@ -288,6 +291,10 @@ export default defineConfig({
   ]);
 
   const entryScript = opts.react ? "/src/main.tsx" : "/src/main.ts";
+  const feedbackScriptTag =
+    opts.archetype === "game"
+      ? '<script src="/__dockyard/feedback.js" data-mode="manual" defer></script>'
+      : '<script src="/__dockyard/feedback.js" defer></script>';
   files.push([
     "index.html",
     `<!doctype html>
@@ -300,6 +307,7 @@ export default defineConfig({
   <body>
     <main id="app"></main>
     <script type="module" src="${entryScript}"></script>
+    ${feedbackScriptTag}
   </body>
 </html>
 `,
@@ -482,6 +490,7 @@ function scaffoldAppStarter(targetDir: string, opts: NewCommandOptions): string[
   const appYaml = serializeAppYaml({
     schema: 1,
     name: opts.slug,
+    feedback: true,
     runtime: {
       port: 3000,
       healthcheck: "/healthz",
@@ -648,6 +657,10 @@ export default defineConfig({
   ]);
 
   const clientEntry = useReact ? "/src/client/main.tsx" : "/src/client/main.ts";
+  const feedbackScriptTag =
+    opts.archetype === "game"
+      ? '<script src="/__dockyard/feedback.js" data-mode="manual" defer></script>'
+      : '<script src="/__dockyard/feedback.js" defer></script>';
   files.push([
     "index.html",
     `<!doctype html>
@@ -660,6 +673,7 @@ export default defineConfig({
   <body class="bg-slate-950 text-slate-100 antialiased">
     <div id="root"></div>
     <script type="module" src="${clientEntry}"></script>
+    ${feedbackScriptTag}
   </body>
 </html>
 `,

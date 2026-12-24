@@ -1699,6 +1699,7 @@ export class DeployEngine {
         port,
         customDomain: appRow.customDomain,
         access,
+        feedbackEnabled: appYaml?.feedback === true,
       });
     }
 

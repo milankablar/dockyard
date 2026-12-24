@@ -17,7 +17,11 @@ import {
   MIME_BY_EXT,
 } from "./context.ts";
 import { createAppsRoutes } from "./routes/apps.ts";
-import { createFeedbackRoutes, createShipCompatRoutes } from "./routes/feedback.ts";
+import {
+  createFeedbackRoutes,
+  createPublicFeedbackRoutes,
+  createShipCompatRoutes,
+} from "./routes/feedback.ts";
 import { createGroupsRoutes } from "./routes/groups.ts";
 import {
   createCliRoutes,
@@ -80,7 +84,10 @@ export function createDockyardServer(deps: DockyardServerDeps) {
     }
 
     const isBackendRoute =
-      path.startsWith("/api/") || path.startsWith("/hooks/") || path.startsWith("/internal/");
+      path.startsWith("/api/") ||
+      path.startsWith("/hooks/") ||
+      path.startsWith("/internal/") ||
+      path.startsWith("/public/");
     const hasStaticSpa = Boolean(deps.hqDistDir && existsSync(deps.hqDistDir));
     const isPreSetupAllowed =
       path === "/healthz" ||
@@ -217,6 +224,7 @@ export function createDockyardServer(deps: DockyardServerDeps) {
   // Mount all typed RPC route modules
   const app = root
     .route("/", coreRoutes)
+    .route("/public", createPublicFeedbackRoutes(ctx))
     .route("/api/setup", createSetupRoutes(ctx))
     .route("/api/apps", createAppsRoutes(ctx))
     .route("/api/groups", createGroupsRoutes(ctx))

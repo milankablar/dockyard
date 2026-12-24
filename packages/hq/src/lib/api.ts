@@ -621,7 +621,7 @@ export const api = {
   // Feedback
   listFeedback(
     params: { status?: string; appSlug?: string } = {},
-  ): Promise<{ items: FeedbackItem[] }> {
+  ): Promise<{ items: FeedbackItem[]; agentIssueLabel: string }> {
     const query = new URLSearchParams();
     if (params.status && params.status !== "all") {
       query.set("status", params.status);
@@ -641,6 +641,7 @@ export const api = {
     pageUrl?: string;
     screenshotDataUrl?: string;
     createGitHubIssue?: boolean;
+    sendToAgent?: boolean;
   }) {
     return requestJson<{ ok: boolean; item: FeedbackItem }>("/api/feedback", {
       method: "POST",
@@ -654,6 +655,7 @@ export const api = {
       status?: "open" | "in_progress" | "done" | "dismissed" | "resolved" | "closed";
       reply?: string;
       createGitHubIssue?: boolean;
+      sendToAgent?: boolean;
     },
   ) {
     return requestJson<{ ok: boolean; item: FeedbackItem }>(

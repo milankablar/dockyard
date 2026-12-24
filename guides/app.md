@@ -45,6 +45,11 @@ app/
 - Validate all request bodies at trust boundaries with Zod.
 - Never log secrets, authorization headers, or environment variables.
 
+## Built-In Feedback Widget
+
+- New apps enable `feedback: true` in `app.yaml` and load `<script src="/__dockyard/feedback.js" defer></script>` for a zero-config same-origin feedback button.
+- Add `data-mode="manual"` to hide the floating pill and trigger the modal from your own UI with `window.dockyardFeedback?.open()`.
+
 ## Dual-Viewport Quality Bar
 
 1. Every view must work cleanly at both **Desktop (`1280x800`)** and **Mobile (`390x844`)** with zero horizontal scroll (`scrollWidth <= innerWidth`).
