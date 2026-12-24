@@ -1,28 +1,41 @@
 {
   "name": "dockyard",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Open-source, self-hosted Personal Software Factory — build, preview, ship, and share apps from any Docker host",
+  "description": "Lean, self-hosted Personal Software Factory — build, preview, verify, pentest, and ship apps from any Docker host",
   "license": "MIT",
-  "workspaces": [
-    "packages/*"
-  ],
   "scripts": {
-    "verify": "bun run lint && bun run typecheck && bun run test",
+    "dev": "bun --watch src/index.ts",
+    "start": "bun run src/index.ts",
+    "build:web": "mkdir -p dist/web && cp web/index.html dist/web/index.html && bun build web/main.tsx --outdir dist/web --target browser --minify && bunx @tailwindcss/cli -i web/styles.css -o dist/web/styles.css --minify",
+    "build:cli": "bun build src/cli.ts --compile --outfile dist/dockyard",
+    "build": "bun run build:web && bun build src/index.ts --outfile dist/server.js --target bun --minify",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
-    "typecheck": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/tsconfig.tsbuildinfo -p tsconfig.json && tsc --noEmit -p packages/hq/tsconfig.json",
-    "build:hq": "bun run --filter @dockyard/hq build",
-    "build:cli": "bun build packages/cli/src/index.ts --compile --outfile packages/cli/dist/dockyard",
-    "test": "bun test packages",
-    "test:e2e": "bun test tests/e2e --timeout 180000",
-    "test:e2e:hq": "bun test tests/e2e/hq.e2e.test.ts --timeout 180000"
+    "typecheck": "tsc --noEmit",
+    "test": "bun test tests/unit.test.ts",
+    "test:e2e": "bun test tests/hq.e2e.test.ts --timeout 120000",
+    "verify": "bun run lint && bun run typecheck && bun run test"
+  },
+  "dependencies": {
+    "hono": "^4.7.10",
+    "jose": "^6.0.11",
+    "octokit": "^5.0.3",
+    "openai": "^4.104.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "yaml": "^2.8.0",
+    "zod": "^3.25.30"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.0.0",
+    "@tailwindcss/cli": "^4.1.8",
     "@types/bun": "^1.2.15",
+    "@types/react": "^19.1.6",
+    "@types/react-dom": "^19.1.5",
     "playwright": "^1.59.0",
+    "tailwindcss": "^4.1.8",
     "typescript": "^5.8.3"
   }
 }

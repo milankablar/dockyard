@@ -41,8 +41,5 @@ jobs:
       - name: Run verify suite
         run: bun run verify
 
-      - name: Build HQ web bundle
-        run: bun run build:hq
-
-      - name: Build standalone CLI binary
-        run: bun run build:cli && ./packages/cli/dist/dockyard --version
+      - name: Build server, web UI & standalone CLI
+        run: bun run build && bun run build:cli && ./dist/dockyard --version

@@ -1,113 +1,80 @@
 # Dockyard
 
-**Open-source, self-hosted Personal Software Factory** — build, preview, ship, and share apps from any Docker host.
+**Lean, self-hosted Personal Software Factory** (~2,850 LOC backend/CLI + ~1,600 LOC HQ UI, single Bun package) — deploy, preview, lock down, monitor, and pentest your apps from any Docker host.
 
-Dockyard gives a solo builder or small team a self-hosted platform where AI coding agents and humans can build apps in GitHub, preview every change safely, pass automated security & health checks, and ship to production with zero-downtime swaps, encrypted secrets, automatic backups, and one-click sharing.
-
----
-
-## 3-Zone Architecture
-
-```text
-+-----------------------------------------------------------------------------+
-| Zone 1: Edge & Identity (Cloudflare Tunnel + Access, or Local *.localhost)  |
-|   hq.<domain> | <slug>.<domain> | draft--<slug>.<domain> | custom domains   |
-+--------------------------------------+--------------------------------------+
-                                       |
-                                       v
-+-----------------------------------------------------------------------------+
-| Zone 2: Dockyard Control Plane (2-container deploy/compose.yaml)            |
-|   +-----------------------+  unix://   +--------------------------------+   |
-|   | dockyard-caddy        |<---------->| dockyard (oven/bun:1-slim)     |   |
-|   | (caddy:2-alpine)      | admin.sock |  - HQ Web UI & REST API        |   |
-|   | - Reverse proxy       |            |  - Forward-auth JWT gate       |   |
-|   | - Header anti-spoof   |            |  - Build/Deploy/Preview Engine |   |
-|   | - 5s swap buffering   |            |  - SQLite WAL + age vault      |   |
-|   | - 10 MB JSON logs     |            |  - Kali+LLM Pentest + Janitor  |   |
-|   +-----------+-----------+            +---------------+----------------+   |
-+---------------|----------------------------------------|--------------------+
-                |                                        | Docker API
-                v                                        v
-+-----------------------------------------------------------------------------+
-| Zone 3: Isolated App Runtime (per-app /28 networks, hardened containers)    |
-|   dockyard-<slug>-<sha>     (production, non-root, cap-drop=ALL, pids=256)  |
-|   dockyard-preview-<slug>-* (owner-only previews, auto-sleep after 30m)     |
-|   dockyard-cloudflared      (optional managed Cloudflare Tunnel container)  |
-+-----------------------------------------------------------------------------+
-```
-
----
-
-## Streamlined 2-Step Onboarding
-
-Run Dockyard on Linux, macOS, Windows (Docker Desktop WSL2), or an Ubuntu 24.04 VPS with a single command, then complete the 2-step Setup Wizard in your browser:
-
-- **Linux / macOS:** `./deploy/install.sh` (or `docker compose -f deploy/compose.yaml up -d`)
-- **Windows:** `.\deploy\install.ps1` (or `docker compose -f deploy/compose.yaml up -d`)
-- **Cloud VPS:** [`deploy/cloud-init.yaml`](deploy/cloud-init.yaml)
-- Open the one-time setup link printed in logs (exchanged immediately for an `HttpOnly` `dockyard_setup` cookie):
-  - **Step 1:** Choose **Local only (`*.localhost`)** (1-click auto-verify & enter HQ) or **Live on my domain (`*.yourdomain.dev`)**.
-  - **Step 2 (Live only):** Connect your GitHub App and paste one scoped Cloudflare API token. Dockyard provisions your permanent tunnel, DNS, and Access policies, hands off seamlessly to `https://hq.<domain>`, authenticates via your Cloudflare Access owner JWT, runs all 6 health checks, and opens HQ.
-- Back up your one-time `age` vault recovery key anytime from the non-blocking HQ banner (permanently sealed with `410 Gone` once confirmed).
-
-See [docs/QUICKSTART.md](docs/QUICKSTART.md) for the full walkthrough.
-
----
-
-## Unified App UI & Per-App Deploy Gate (`Fast` vs `Proper`)
-
-Every app shares the exact same clean 4-tab interface (**Overview**, **Logs**, **Access & Security**, **Settings**) and action bar (**Open Live**, **Preview**, **Deploy**, **Rollback**). Per-app deploy strictness is controlled by a single **Deploy Gate** toggle:
-
-| Capability               | `fast` Gate (Default)                                             | `proper` Gate                                              |
-| ------------------------ | ----------------------------------------------------------------- | ---------------------------------------------------------- |
-| Primary workflow         | 1-click **Deploy** / `dockyard deploy` and quick `draft` previews | Pull Request previews (`pr-<N>--<slug>`) + green CI checks |
-| Protected `main`         | Enforced (branch protection, webhook verification, deploy gate)   | Enforced                                                   |
-| Preview URLs             | `draft--<slug>.<domain>` (owner-only, auto-sleeps after 30m idle) | `pr-<N>--<slug>.<domain>` per pull request                 |
-| Exposure widening        | Requires explicit owner approval in HQ before deploying           | Requires explicit owner approval in HQ before deploying    |
-| Pre-public security gate | Required before exposing any app or path publicly                 | Required before exposing any app or path publicly          |
-
----
-
-## Security Scanning (Built-in + Optional Kali & LLM API)
-
-Every scan boots a throwaway staging container of your app on an isolated zero-egress `--internal` Docker network with disposable `/data` and dummy env stubs (never touching live production or `secrets.enc`):
-
-1. **Built-in Deterministic Scanner (always on):** Scans client JS bundles for leaked secrets, checks `protected_paths` auth boundaries and spoofed identity headers, verifies security headers/cookies/CORS/open redirects, and checks sensitive files with SPA-fallback baseline comparison.
-2. **Optional Ephemeral Kali + OpenAI-Compatible LLM Audit:** Configure any OpenAI-compatible endpoint (`baseUrl`, `model`, optional write-only API key in `AgeVault`) in **Settings → Security Scanner** to spin up a hardened ephemeral Kali container (`--cap-drop=ALL`, zero egress, zero secrets inside container) driven by a bounded tool loop against the isolated staging target.
-
----
-
-## Workspace Structure
-
-| Path              | Description                                                                                                                                                                                                     |
-| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/core`   | `@dockyard/core` — Pure schemas (`app.yaml`, `SystemConfig`, `DeployGate`), Drizzle SQLite schema & migrations, `age` vault, Cloudflare Access RS256 JWT verifier, Caddy & Cloudflare generators, deploy gates. |
-| `packages/engine` | `@dockyard/engine` — Docker, Caddy, GitHub, Cloudflare, Backup, Janitor, Built-in + Kali/LLM Pentest runtime adapters, and modular Hono RPC control plane (`routes/{setup,apps,groups,feedback,ops}.ts`).       |
-| `packages/hq`     | `@dockyard/hq` — Dockyard HQ React 19 + Tailwind v4 web dashboard: 2-step Setup Wizard, 4-item nav (`Apps`, `People`, `Feedback`, `Settings`), unified Add App modal, 4-tab App Detail, 3-section Settings.     |
-| `packages/cli`    | `@dockyard/cli` — Cross-platform standalone `dockyard` / `dockyard.exe` CLI with 7 core commands (`init`, `new`, `dev`, `deploy`, `status`, `logs`, `rollback`).                                                |
-| `starters/`       | Production starters: `starters/web` (`caddy:2-alpine` non-root static SPA) and `starters/app` (`oven/bun:1-slim` non-root Bun + Hono + React 19 + Tailwind v4 + optional SQLite WAL & WebSockets).              |
-| `guides/`         | One-page craft guides (`guides/game.md`, `guides/app.md`, `guides/custom.md`) copied into new apps as `docs/CRAFT.md`.                                                                                          |
-| `deploy/`         | Lean multi-stage `Dockerfile`, 2-service `compose.yaml`, `install.sh`, `install.ps1`, and `cloud-init.yaml`.                                                                                                    |
-
----
-
-## Development Commands
+## Quickstart (60 seconds)
 
 ```bash
-bun install          # Install workspace dependencies
-bun run verify       # Run Biome lint + TypeScript typecheck + Bun unit tests
-bun run build:hq     # Build Dockyard HQ SPA bundle
-bun run build:cli    # Compile standalone native CLI binary (packages/cli/dist/dockyard)
-bun run test:e2e     # Run live Docker + Caddy + Pentest + HQ Playwright E2E suite
+git clone https://github.com/milankablar/dockyard.git
+cd dockyard
+./deploy/install.sh
 ```
 
-## Documentation
+Open **`http://hq.localhost:8080`** and choose:
 
-- [Quickstart & Onboarding Guide](docs/QUICKSTART.md)
-- [Architecture Guide](docs/ARCHITECTURE.md)
-- [`app.yaml` Contract Specification](docs/APP_YAML.md)
-- [Security Model](docs/SECURITY.md)
-- [AI Agent & Contributor Guide](AGENTS.md)
+- **Local (`*.localhost`)**: 1-click instant HQ.
+- **Live Domain (`*.yourdomain.dev`)**: paste a GitHub PAT + scoped Cloudflare API token -> Dockyard provisions your Cloudflare Tunnel, wildcard DNS, and Cloudflare Access gate automatically, then prints your one-time CLI API token and GitHub webhook secret.
+
+### Automatic Deploys & PR Previews (GitHub Webhook)
+
+Point a GitHub repository (or organization) webhook to:
+
+- **Payload URL:** `https://hq.<yourdomain>/api/webhooks/github`
+- **Content type:** `application/json`
+- **Secret:** the webhook secret shown after setup
+- **Events:** `Pushes` + `Pull requests`
+
+Merges to an app's default branch trigger a zero-downtime swap; open/updated PRs spin up auto-sleeping preview containers (`<branch>--<slug>.<yourdomain>`).
+
+## How It Works (Native Primitives, Zero Bloat)
+
+| Concern                | Native Primitive                                                                                                                                                                                          | Where It Runs                                                                                 |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| **Queue & State**      | **GitHub Issues + Labels** (`feedback`, `scope`, `build`, `auto-ship` -> `working`, `needs-input`, `pr-open`) + `/__dockyard/feedback.js`                                                                 | **GitHub** (source of truth) · **Dockyard** (writes issues, reads pulse)                      |
+| **Build & Verify**     | Coding agent worktrees + deterministic CI (`gitleaks`, lint/types/tests, `docker build`) + Playwright                                                                                                     | **Local dev box** (AI build + interactive QA) · **GitHub Actions CI** (clean-room merge gate) |
+| **Hosting & Previews** | **`docker` CLI** + generated **`Caddyfile`** (`caddy:2-alpine`) + **`cloudflared`**                                                                                                                       | **Dockyard Server** (zero open host ports, isolated per-app networks, non-root containers)    |
+| **Access & Secrets**   | **Cloudflare Access** (`Private` / `Email allow-list` / `Public`, verified with `jose`) + AES-256-GCM write-only env store                                                                                | **Dockyard Server + Cloudflare Edge**                                                         |
+| **Pentest**            | Isolated `--internal` Docker network + throwaway app copy + ephemeral scanner (`deploy/Dockerfile.scanner` with `nuclei`, `ffuf`, `nmap`, `curl`) + any **OpenAI-compatible LLM** (e.g. Qwen4 uncensored) | **Dockyard Server** -> files Issues in **GitHub**                                             |
+| **Control Panel**      | Single **Bun + Hono + `bun:sqlite`** server + React/Tailwind HQ UI                                                                                                                                        | **Dockyard Server** (`hq.<domain>`)                                                           |
+
+## App Contract (`app.yaml`)
+
+```yaml
+schema: 1
+name: my-app
+runtime:
+  port: 3000
+  healthcheck: /healthz
+  db: sqlite # none | sqlite (mounts /data)
+  memory: 512m
+access:
+  default: private # private | allowlist | public
+feedback: true # serves same-origin /__dockyard/feedback.js
+```
+
+## CLI
+
+```bash
+bun run build:cli
+./dist/dockyard init https://hq.yourdomain.dev <api-token>
+./dist/dockyard new my-app --app
+./dist/dockyard status
+./dist/dockyard deploy my-app
+./dist/dockyard preview my-app feat-branch
+./dist/dockyard pentest my-app
+./dist/dockyard logs my-app
+./dist/dockyard rollback my-app
+```
+
+## Development
+
+```bash
+bun install
+bun run verify     # Biome lint + strict tsc + unit tests
+bun run build      # Build HQ web UI + server bundle
+bun run build:cli  # Compile standalone dockyard CLI
+bun run test:e2e   # Dual Desktop (1440x900) + Mobile (390x844) Playwright E2E
+```
 
 ## License
 
