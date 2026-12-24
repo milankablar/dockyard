@@ -1,6 +1,6 @@
 FROM docker:27-cli AS docker-cli
 
-FROM oven/bun:1-slim AS builder
+FROM --platform=$BUILDPLATFORM oven/bun:1-slim AS builder
 WORKDIR /src
 
 COPY package.json bun.lock tsconfig.base.json tsconfig.json ./
