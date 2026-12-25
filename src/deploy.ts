@@ -79,24 +79,33 @@ export const syncCaddy = (ctx: DeployContext, config?: SystemConfig) =>
 export async function syncCloudflareAccessForApp(
   ctx: DeployContext,
   app: AppRecord,
+  prevPublicPaths?: string[],
 ): Promise<AppRecord> {
   const cfg = ctx.store.getConfig();
   if (cfg.mode !== "live") return app;
   if (!cfg.cfTokenEnc || !cfg.cfAccountId || !cfg.cfZoneId)
     throw new Error("Cloudflare configuration incomplete");
   const token = ctx.secrets.decrypt(cfg.cfTokenEnc);
-  const res = await ctx.cloudflare.syncAccessApp(
-    { token, accountId: cfg.cfAccountId, zoneId: cfg.cfZoneId, domain: cfg.domain },
-    {
-      name: `Dockyard: ${app.slug}`,
-      hostname: `${app.slug}.${cfg.domain}`,
-      mode: app.accessMode,
-      ownerEmail: cfg.ownerEmail,
-      allowlistEmails: app.allowlistEmails,
-      existingAppId: app.cfAccessAppId,
-    },
-  );
+  const cfCtx = { token, accountId: cfg.cfAccountId, zoneId: cfg.cfZoneId, domain: cfg.domain };
+  const hostname = `${app.slug}.${cfg.domain}`;
+  const res = await ctx.cloudflare.syncAccessApp(cfCtx, {
+    name: `Dockyard: ${app.slug}`,
+    hostname,
+    mode: app.accessMode,
+    ownerEmail: cfg.ownerEmail,
+    allowlistEmails: app.allowlistEmails,
+    existingAppId: app.cfAccessAppId,
+  });
   if (!res.appId || !res.aud) throw new Error("Missing Cloudflare app identity");
+  const nextPaths = app.accessMode === "public" ? [] : (app.publicPaths ?? []);
+  if (nextPaths.length > 0 || (prevPublicPaths?.length ?? 0) > 0) {
+    await ctx.cloudflare.syncPublicPathApps(cfCtx, {
+      slug: app.slug,
+      hostname,
+      ownerEmail: cfg.ownerEmail,
+      publicPaths: nextPaths,
+    });
+  }
   return { ...app, cfAccessAppId: res.appId, audience: res.aud };
 }
 
@@ -105,20 +114,22 @@ export async function deleteCloudflareAccessForApp(
   app: AppRecord,
 ): Promise<void> {
   const cfg = ctx.store.getConfig();
-  if (
-    cfg.mode !== "live" ||
-    !app.cfAccessAppId ||
-    !cfg.cfTokenEnc ||
-    !cfg.cfAccountId ||
-    !cfg.cfZoneId
-  ) {
+  if (cfg.mode !== "live" || !cfg.cfTokenEnc || !cfg.cfAccountId || !cfg.cfZoneId) {
     return;
   }
   const token = ctx.secrets.decrypt(cfg.cfTokenEnc);
-  await ctx.cloudflare.deleteAccessApp(
-    { token, accountId: cfg.cfAccountId, zoneId: cfg.cfZoneId, domain: cfg.domain },
-    app.cfAccessAppId,
-  );
+  const cfCtx = { token, accountId: cfg.cfAccountId, zoneId: cfg.cfZoneId, domain: cfg.domain };
+  if ((app.publicPaths?.length ?? 0) > 0) {
+    await ctx.cloudflare.syncPublicPathApps(cfCtx, {
+      slug: app.slug,
+      hostname: `${app.slug}.${cfg.domain}`,
+      ownerEmail: cfg.ownerEmail,
+      publicPaths: [],
+    });
+  }
+  if (app.cfAccessAppId) {
+    await ctx.cloudflare.deleteAccessApp(cfCtx, app.cfAccessAppId);
+  }
 }
 
 interface ReleaseRequest {
@@ -161,13 +172,16 @@ async function prepare(
   const file = path.join(dir, "app.yaml");
   if (!fs.lstatSync(file).isFile()) throw new Error("app.yaml must be a regular file");
   const manifest = parseAppYaml(fs.readFileSync(file, "utf8"));
-  if (manifest.access.public_paths.length || manifest.access.protected_paths.length)
-    throw new Error("Per-path access rules are unsupported. Use an app-wide policy in HQ.");
+  if (manifest.access.protected_paths.length)
+    throw new Error(
+      "protected_paths is unsupported. Use private/allowlist with access.public_paths instead.",
+    );
   const { db, ...runtime } = manifest.runtime;
-  const settings = {
+  const settings: Runtime = {
     ...runtime,
     dbMode: db,
     feedbackEnabled: manifest.feedback,
+    publicPaths: Array.from(new Set(manifest.access.public_paths)),
     required: manifest.env.required,
   };
   if (opts.kind === "prod") checkEnv(app, settings);
@@ -269,7 +283,7 @@ async function release(ctx: DeployContext, opts: ReleaseRequest): Promise<Deploy
       status: "running" as const,
     };
     if (!preview) {
-      const policy = await syncCloudflareAccessForApp(ctx, candidate);
+      const policy = await syncCloudflareAccessForApp(ctx, candidate, app.publicPaths);
       candidate = { ...candidate, cfAccessAppId: policy.cfAccessAppId, audience: policy.audience };
     }
     store.stage(id, name, runtime, image);
@@ -301,7 +315,8 @@ async function release(ctx: DeployContext, opts: ReleaseRequest): Promise<Deploy
     });
     steps.push(`Health confirmed for ${sha}`);
     if (!preview) {
-      if (app.accessMode !== "private") await docker.checkExposure(name, sha);
+      if (app.accessMode !== "private" || (runtime.publicPaths?.length ?? 0) > 0)
+        await docker.checkExposure(name, sha);
       await docker.persist(name);
     }
     const host = preview
@@ -381,11 +396,19 @@ export async function changeAccess(
         { probeContainer: ctx.caddyContainer, expectedSha: current.activeSha },
       );
     }
-    const updated = await syncCloudflareAccessForApp(ctx, { ...current, ...policy });
+    const updated = await syncCloudflareAccessForApp(
+      ctx,
+      { ...current, ...policy },
+      current.publicPaths,
+    );
     try {
       await publish(ctx, { app: updated }, () => ctx.store.upsertApp(updated));
     } catch (error) {
-      await syncCloudflareAccessForApp(ctx, { ...current, cfAccessAppId: updated.cfAccessAppId });
+      await syncCloudflareAccessForApp(
+        ctx,
+        { ...current, cfAccessAppId: updated.cfAccessAppId },
+        updated.publicPaths,
+      );
       throw error;
     }
     return updated;
@@ -440,6 +463,25 @@ export function deleteApp(ctx: DeployContext, slug: string) {
       await ctx.docker.removeNetwork(net);
     }
   });
+}
+
+export async function pruneUnusedImages(ctx: DeployContext): Promise<{ removed: string[] }> {
+  const keep = new Set<string>();
+  for (const app of ctx.store.listApps()) {
+    if (app.activeSha) {
+      const active = ctx.store
+        .listDeploys(app.slug, 100)
+        .find((d) => d.kind === "prod" && d.status === "running" && d.sha === app.activeSha);
+      if (active?.image) keep.add(active.image);
+      keep.add(`dockyard/${app.slug}:${app.activeSha.slice(0, 8)}`);
+    }
+    const prev = ctx.store.previousRelease(app.slug, app.activeSha);
+    if (prev?.image) keep.add(prev.image);
+  }
+  for (const preview of ctx.store.listActivePreviews()) {
+    if (preview.image) keep.add(preview.image);
+  }
+  return ctx.docker.pruneImages(keep);
 }
 
 export async function reconcileRoutes(ctx: DeployContext) {

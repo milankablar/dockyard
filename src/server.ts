@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Hono } from "hono";
@@ -56,9 +57,73 @@ const FeedbackPayloadSchema = z.object({
   title: z.string().min(2).max(160),
   body: z.string().max(4000).default(""),
   mode: z.enum(["feedback", "scope", "build"]).default("feedback"),
-  pageUrl: z.string().max(500).optional(),
+  pageUrl: z
+    .string()
+    .max(500)
+    .refine((u) => {
+      try {
+        const p = new URL(u);
+        return p.protocol === "http:" || p.protocol === "https:";
+      } catch {
+        return false;
+      }
+    }, "pageUrl must use http(s)")
+    .optional(),
   viewport: z.string().max(40).optional(),
+  website: z.string().max(500).optional(),
 });
+
+const NON_SECRET_LOG_VALUES = new Set(["true", "false", "production", "development"]);
+const FEEDBACK_MAX_BYTES = 16 * 1024;
+const PUBLIC_FEEDBACK_CAP = 200;
+
+export function redactLogSecrets(logs: string, envValues: string[]): string {
+  const unique = Array.from(
+    new Set(envValues.filter((v) => v.length >= 6 && !NON_SECRET_LOG_VALUES.has(v.toLowerCase()))),
+  ).sort((a, b) => b.length - a.length);
+  let out = logs;
+  for (const value of unique) out = out.replaceAll(value, "[redacted]");
+  return out;
+}
+
+export function resolveStaticFile(webDistDir: string, reqPath: string): string {
+  const rootDir = path.resolve(webDistDir);
+  const fallback = path.join(rootDir, "index.html");
+  if (reqPath.includes("\0")) return fallback;
+  const rel = reqPath === "/" ? "/index.html" : reqPath;
+  const resolved = path.resolve(rootDir, rel.replace(/^[/\\]+/, ""));
+  if (
+    resolved.startsWith(rootDir + path.sep) &&
+    fs.existsSync(resolved) &&
+    fs.statSync(resolved).isFile()
+  ) {
+    return resolved;
+  }
+  return fallback;
+}
+
+function checkRateLimit(
+  buckets: Map<string, number[]>,
+  key: string,
+  limit: number,
+  windowMs: number,
+): boolean {
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  const recent = (buckets.get(key) ?? []).filter((t) => t > cutoff);
+  if (recent.length >= limit) {
+    buckets.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  buckets.set(key, recent);
+  if (buckets.size > 5000) {
+    for (const [k, ts] of buckets) {
+      if (ts.every((t) => t <= cutoff)) buckets.delete(k);
+    }
+  }
+  return true;
+}
 
 export function createServer(deps: ServerDeps): Hono {
   const app = new Hono();
@@ -77,7 +142,8 @@ export function createServer(deps: ServerDeps): Hono {
   const jobs = new Jobs();
   const setupJobs = new Jobs();
   let configuring = false;
-  const limits = new Map<string, { until: number; count: number }>();
+  const ipLimits = new Map<string, number[]>();
+  const appLimits = new Map<string, number[]>();
   app.use("*", async (c, next) => {
     await next();
     c.header("X-Content-Type-Options", "nosniff");
@@ -113,11 +179,34 @@ export function createServer(deps: ServerDeps): Hono {
     }),
   );
 
+  app.get("/__dockyard/feedback/meta", async (c) => {
+    const slug = c.req.header("x-dockyard-app-slug");
+    if (!slug || !deps.store.getApp(slug)) return c.json({ owner: false });
+    const actor = await identity(slug, c.req.raw);
+    return c.json({ owner: actor?.role === "owner" });
+  });
+
   // Feedback submitted from any deployed app via /__dockyard/feedback.js
   app.post("/__dockyard/feedback", async (c) => {
-    const raw = await c.req.json().catch(() => null);
+    const contentLength = Number(c.req.header("content-length") ?? "0");
+    if (contentLength > FEEDBACK_MAX_BYTES) {
+      return c.json({ error: "Payload too large" }, 413);
+    }
+    const rawText = await c.req.text();
+    if (Buffer.byteLength(rawText, "utf8") > FEEDBACK_MAX_BYTES) {
+      return c.json({ error: "Payload too large" }, 413);
+    }
+    let raw: unknown = null;
+    try {
+      raw = JSON.parse(rawText);
+    } catch {
+      return c.json({ error: "Invalid JSON" }, 400);
+    }
     const parsed = FeedbackPayloadSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+    // Silent honeypot drop (zero DB writes, zero GitHub API calls).
+    if (parsed.data.website?.trim()) return c.json({ ok: true }, 200);
 
     const slug = c.req.header("x-dockyard-app-slug");
     if (!slug) return c.json({ error: "Missing app slug" }, 400);
@@ -125,18 +214,43 @@ export function createServer(deps: ServerDeps): Hono {
     const target = deps.store.getApp(slug);
     if (!target) return c.json({ error: `Unknown app "${slug}"` }, 404);
 
+    const actor = await identity(slug, c.req.raw);
+    if (!actor?.feedback) return c.json({ error: "Feedback unavailable" }, 403);
+
+    const ip =
+      c.req.header("cf-connecting-ip")?.trim() ||
+      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
+      "local";
+    if (
+      !checkRateLimit(ipLimits, ip, 5, 15 * 60 * 1000) ||
+      !checkRateLimit(appLimits, slug, 30, 60 * 60 * 1000)
+    ) {
+      return c.json({ error: "Try again later" }, 429);
+    }
+
+    // Anonymous public intake: store in SQLite for owner triage, never hit GitHub directly.
+    if (!actor.email) {
+      if (deps.store.countOpenPublicFeedback(slug) >= PUBLIC_FEEDBACK_CAP) {
+        return c.json({ error: "Feedback inbox full for this app" }, 429);
+      }
+      const id = crypto.randomBytes(6).toString("hex");
+      deps.store.insertPublicFeedback({
+        id,
+        slug,
+        title: parsed.data.title,
+        body: parsed.data.body,
+        pageUrl: parsed.data.pageUrl ?? null,
+        viewport: parsed.data.viewport ?? null,
+        status: "open",
+        issueUrl: null,
+        createdAt: new Date().toISOString(),
+      });
+      return c.json({ ok: true, queued: true, id }, 201);
+    }
+
     const cfg = deps.store.getConfig();
     if (!cfg.githubTokenEnc) return c.json({ error: "GitHub is not configured" }, 400);
 
-    const actor = await identity(slug, c.req.raw);
-    if (!actor?.feedback) return c.json({ error: "Feedback unavailable" }, 403);
-    let bucket = limits.get(slug);
-    if (!bucket || Date.now() > bucket.until) {
-      bucket = { until: Date.now() + 60000, count: 0 };
-      limits.set(slug, bucket);
-    }
-    if (++bucket.count > 10) return c.json({ error: "Try again later" }, 429);
-    const sender = actor.email || "anonymous";
     const isOwner = actor.role === "owner";
     const label = isOwner ? parsed.data.mode : "feedback";
     const labels = label === "feedback" ? ["feedback"] : ["feedback", label];
@@ -146,7 +260,7 @@ export function createServer(deps: ServerDeps): Hono {
       "",
       "---",
       `- **App:** \`${target.slug}\``,
-      `- **Submitted by:** \`${sender}\``,
+      `- **Submitted by:** \`${actor.email}\``,
       parsed.data.pageUrl ? `- **Page:** ${parsed.data.pageUrl}` : "",
       parsed.data.viewport ? `- **Viewport:** ${parsed.data.viewport}` : "",
     ].filter(Boolean);
@@ -319,7 +433,112 @@ export function createServer(deps: ServerDeps): Hono {
       envEnc: {},
     });
     const cfg = deps.store.getConfig();
-    return c.json({ app: sanitizeApp(created, cfg.mode, cfg.domain) }, 201);
+    let webhookWired = false;
+    let webhookWarning: string | undefined;
+    if (cfg.mode === "live" && cfg.githubTokenEnc && cfg.githubWebhookSecretEnc) {
+      try {
+        await deps.github.ensureWebhook(
+          deps.secrets.decrypt(cfg.githubTokenEnc),
+          created.repo,
+          `https://hq.${cfg.domain}/api/webhooks/github`,
+          deps.secrets.decrypt(cfg.githubWebhookSecretEnc),
+        );
+        webhookWired = true;
+      } catch (err) {
+        webhookWarning = err instanceof Error ? err.message : "Failed to wire GitHub webhook";
+      }
+    }
+    return c.json(
+      {
+        app: sanitizeApp(created, cfg.mode, cfg.domain),
+        webhookWired,
+        ...(webhookWarning ? { webhookWarning } : {}),
+      },
+      201,
+    );
+  });
+
+  api.post("/apps/:slug/webhook", async (c) => {
+    const item = deps.store.getApp(c.req.param("slug"));
+    if (!item) return c.json({ error: "Not found" }, 404);
+    const cfg = deps.store.getConfig();
+    if (cfg.mode !== "live") {
+      return c.json({ error: "GitHub webhook wiring requires Live mode" }, 400);
+    }
+    if (!cfg.githubTokenEnc || !cfg.githubWebhookSecretEnc) {
+      return c.json({ error: "GitHub token and webhook secret must be configured" }, 400);
+    }
+    const url = `https://hq.${cfg.domain}/api/webhooks/github`;
+    const res = await deps.github.ensureWebhook(
+      deps.secrets.decrypt(cfg.githubTokenEnc),
+      item.repo,
+      url,
+      deps.secrets.decrypt(cfg.githubWebhookSecretEnc),
+    );
+    return c.json({ ok: true, created: res.created, id: res.id, url });
+  });
+
+  api.get("/apps/:slug/backup", async (c) => {
+    const item = deps.store.getApp(c.req.param("slug"));
+    if (!item) return c.json({ error: "Not found" }, 404);
+    if (item.dbMode !== "sqlite") {
+      return c.json({ error: "App does not use SQLite storage" }, 400);
+    }
+    const stream = await deps.docker.streamBackupTar(`${deps.dataVolumePrefix}_${item.slug}_data`);
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/x-tar",
+        "Content-Disposition": `attachment; filename="${item.slug}-backup.tar"`,
+        "Cache-Control": "no-store",
+      },
+    });
+  });
+
+  api.get("/feedback", (c) => {
+    const slug = c.req.query("slug") || undefined;
+    const includePromoted = c.req.query("all") === "1";
+    return c.json({ items: deps.store.listPublicFeedback({ slug, includePromoted }) });
+  });
+
+  api.post("/feedback/:id/promote", async (c) => {
+    const fb = deps.store.getPublicFeedback(c.req.param("id"));
+    if (!fb) return c.json({ error: "Feedback not found" }, 404);
+    const target = deps.store.getApp(fb.slug);
+    if (!target) return c.json({ error: "App not found" }, 404);
+    const body = z
+      .object({ label: z.enum(["feedback", "scope", "build"]).default("feedback") })
+      .safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+
+    const cfg = deps.store.getConfig();
+    if (!cfg.githubTokenEnc) return c.json({ error: "GitHub token not configured" }, 400);
+
+    const labels = body.data.label === "feedback" ? ["feedback"] : ["feedback", body.data.label];
+    const bodyLines = [
+      fb.body || "_No additional details provided._",
+      "",
+      "---",
+      `- **App:** \`${fb.slug}\``,
+      "- **Submitted by:** `public-anonymous` (promoted by owner)",
+      fb.pageUrl ? `- **Page:** ${fb.pageUrl}` : "",
+      fb.viewport ? `- **Viewport:** ${fb.viewport}` : "",
+    ].filter(Boolean);
+
+    const issue = await deps.github.createIssue(deps.secrets.decrypt(cfg.githubTokenEnc), {
+      repo: target.repo,
+      title: fb.title,
+      body: bodyLines.join("\n"),
+      labels,
+    });
+    deps.store.markPublicFeedbackPromoted(fb.id, issue.url);
+    return c.json({ issue, item: deps.store.getPublicFeedback(fb.id) });
+  });
+
+  api.delete("/feedback/:id", (c) => {
+    const removed = deps.store.deletePublicFeedback(c.req.param("id"));
+    if (!removed) return c.json({ error: "Feedback not found" }, 404);
+    return c.json({ ok: true });
   });
 
   api.get("/apps/:slug", async (c) => {
@@ -440,9 +659,8 @@ export function createServer(deps: ServerDeps): Hono {
     const item = deps.store.getApp(c.req.param("slug"));
     if (!item) return c.json({ error: "Not found" }, 404);
     if (!item.activeContainer) return c.json({ logs: "Container is not running yet." });
-    let logs = await deps.docker.logs(item.activeContainer, 200);
-    for (const value of Object.values(deps.secrets.decryptMap(item.envEnc)))
-      if (value) logs = logs.replaceAll(value, "[redacted]");
+    const rawLogs = await deps.docker.logs(item.activeContainer, 200);
+    const logs = redactLogSecrets(rawLogs, Object.values(deps.secrets.decryptMap(item.envEnc)));
     return c.json({ logs });
   });
 
@@ -537,16 +755,7 @@ export function createServer(deps: ServerDeps): Hono {
 
   // --- Static HQ Web UI ---
   app.get("*", (c) => {
-    const reqPath = c.req.path === "/" ? "/index.html" : c.req.path;
-    const safePath = path.normalize(reqPath).replace(/^(\.\.[/\\])+/, "");
-    const candidate = path.join(deps.webDistDir, safePath);
-    const target =
-      candidate.startsWith(deps.webDistDir) &&
-      fs.existsSync(candidate) &&
-      fs.statSync(candidate).isFile()
-        ? candidate
-        : path.join(deps.webDistDir, "index.html");
-
+    const target = resolveStaticFile(deps.webDistDir, c.req.path);
     if (!fs.existsSync(target)) {
       return c.text("Dockyard HQ UI not built. Run `bun run build:web`.", 503);
     }
@@ -569,6 +778,7 @@ function sanitizeApp(app: ReturnType<Store["listApps"]>[number], mode: string, d
     memory: app.memory,
     accessMode: app.accessMode,
     allowlistEmails: app.allowlistEmails,
+    publicPaths: app.publicPaths ?? [],
     feedbackEnabled: app.feedbackEnabled,
     activeSha: app.activeSha,
     status: app.status,

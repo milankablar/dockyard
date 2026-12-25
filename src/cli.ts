@@ -26,25 +26,29 @@ function fail(msg: string): never {
   process.exit(1);
 }
 
+function authHeaders(cfg: CliConfig, json = true): Record<string, string> {
+  return {
+    ...(process.env.CF_ACCESS_CLIENT_ID && process.env.CF_ACCESS_CLIENT_SECRET
+      ? {
+          "CF-Access-Client-Id": process.env.CF_ACCESS_CLIENT_ID,
+          "CF-Access-Client-Secret": process.env.CF_ACCESS_CLIENT_SECRET,
+        }
+      : {}),
+    ...(process.env.CF_ACCESS_TOKEN
+      ? { Cookie: `CF_Authorization=${process.env.CF_ACCESS_TOKEN}` }
+      : {}),
+    Authorization: `Bearer ${cfg.token}`,
+    ...(json ? { "Content-Type": "application/json" } : {}),
+  };
+}
+
 async function api<T>(method: string, route: string, body?: unknown): Promise<T> {
   const cfg = loadConfig();
   const res = await fetch(`${cfg.url.replace(/\/$/, "")}${route}`, {
     method,
     redirect: "manual",
     signal: AbortSignal.timeout(60000),
-    headers: {
-      ...(process.env.CF_ACCESS_CLIENT_ID && process.env.CF_ACCESS_CLIENT_SECRET
-        ? {
-            "CF-Access-Client-Id": process.env.CF_ACCESS_CLIENT_ID,
-            "CF-Access-Client-Secret": process.env.CF_ACCESS_CLIENT_SECRET,
-          }
-        : {}),
-      ...(process.env.CF_ACCESS_TOKEN
-        ? { Cookie: `CF_Authorization=${process.env.CF_ACCESS_TOKEN}` }
-        : {}),
-      Authorization: `Bearer ${cfg.token}`,
-      "Content-Type": "application/json",
-    },
+    headers: authHeaders(cfg, true),
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   if (!res.headers.get("content-type")?.includes("application/json"))
@@ -107,6 +111,7 @@ Usage:
   dockyard preview <slug> <branch>  Deploy an isolated preview container
   dockyard rollback <slug>          Roll back an app to its previous deploy
   dockyard logs <slug>              Print recent container logs
+  dockyard backup <slug> [-o file]  Download a SQLite backup archive (.tar)
   dockyard pentest <slug>           Run isolated Kali + LLM pentest against an app
   dockyard --version                Print CLI version`);
 }
@@ -207,6 +212,31 @@ async function main(): Promise<void> {
       if (!slug) fail("Usage: dockyard logs <slug>");
       const res = await api<{ logs: string }>("GET", `/api/apps/${encodeURIComponent(slug)}/logs`);
       console.log(res.logs);
+      return;
+    }
+    case "backup": {
+      const slug = args[1];
+      if (!slug) fail("Usage: dockyard backup <slug> [-o <file>]");
+      const outFlag = args.findIndex((a) => a === "-o" || a === "--output");
+      const outPath = outFlag !== -1 ? args[outFlag + 1] : `${slug}-backup.tar`;
+      if (!outPath) fail("Missing output file path after -o");
+      const cfg = loadConfig();
+      const res = await fetch(
+        `${cfg.url.replace(/\/$/, "")}/api/apps/${encodeURIComponent(slug)}/backup`,
+        {
+          method: "GET",
+          redirect: "manual",
+          signal: AbortSignal.timeout(120_000),
+          headers: authHeaders(cfg, false),
+        },
+      );
+      if (!res.ok) {
+        const text = await res.text();
+        fail(`HTTP ${res.status}: ${text}`);
+      }
+      const buf = new Uint8Array(await res.arrayBuffer());
+      fs.writeFileSync(outPath, buf);
+      console.log(`Saved SQLite backup to ${outPath} (${buf.byteLength} bytes)`);
       return;
     }
     case "pentest": {

@@ -16,19 +16,28 @@ function getJwks(teamDomain: string) {
   return set;
 }
 
+export interface CfAccessIdentity {
+  email: string;
+  serviceToken?: string;
+}
+
 export async function verifyCfAccessJwt(
   token: string,
   teamDomain: string,
   aud: string,
-): Promise<{ email: string } | null> {
+  key?: Parameters<typeof jwtVerify>[1],
+): Promise<CfAccessIdentity | null> {
   try {
-    const { payload } = await jwtVerify(token, getJwks(teamDomain), {
+    const { payload } = await jwtVerify(token, key ?? getJwks(teamDomain), {
       issuer: `https://${teamDomain}`,
       audience: aud,
-      requiredClaims: ["exp", "email"],
+      requiredClaims: ["exp"],
     });
-    const email = typeof payload.email === "string" ? payload.email.toLowerCase() : "";
-    return email ? { email } : null;
+    const email = typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "";
+    if (email) return { email };
+    const commonName = typeof payload.common_name === "string" ? payload.common_name.trim() : "";
+    if (commonName) return { email: "", serviceToken: commonName };
+    return null;
   } catch {
     return null;
   }
@@ -86,11 +95,16 @@ export function requireAuth(store: Store): MiddlewareHandler {
       return c.json({ error: "Invalid Cloudflare Access token" }, 401);
     }
 
-    if (cfg.ownerEmail && verified.email !== cfg.ownerEmail.toLowerCase()) {
+    if (
+      !verified.serviceToken &&
+      cfg.ownerEmail &&
+      verified.email !== cfg.ownerEmail.toLowerCase()
+    ) {
       return c.json({ error: "Forbidden: owner access required" }, 403);
     }
 
     c.set("actorEmail", verified.email);
+    c.set("actorRole", verified.serviceToken ? "service" : "owner");
     return next();
   };
 }
@@ -110,7 +124,13 @@ function parseCookie(header: string, name: string): string | null {
   return null;
 }
 
-export async function appIdentity(store: Store, slug: string, host: string, jwt: string | null) {
+export async function appIdentity(
+  store: Store,
+  slug: string,
+  host: string,
+  jwt: string | null,
+  verifyJwt: typeof verifyCfAccessJwt = verifyCfAccessJwt,
+) {
   const app = store.getApp(slug);
   const cfg = store.getConfig();
   if (!app || cfg.mode === "unconfigured") return null;
@@ -123,20 +143,26 @@ export async function appIdentity(store: Store, slug: string, host: string, jwt:
   if (!preview && host !== `${slug}.${cfg.domain}`) return null;
   const isPublic = !preview && app.accessMode === "public";
   let email = "";
+  let isService = false;
   if (!isPublic) {
     if (cfg.mode === "local") email = cfg.ownerEmail;
     else {
       const aud = preview ? cfg.cfWildcardAccessAud : app.audience;
       if (!aud || !jwt || !cfg.cfTeamDomain) return null;
-      const verified = await verifyCfAccessJwt(jwt, cfg.cfTeamDomain, aud);
+      const verified = await verifyJwt(jwt, cfg.cfTeamDomain, aud);
       if (!verified) return null;
       email = verified.email;
+      isService = Boolean(verified.serviceToken);
     }
+  } else if (cfg.mode === "live" && jwt && cfg.cfTeamDomain && app.audience) {
+    const verified = await verifyJwt(jwt, cfg.cfTeamDomain, app.audience);
+    if (verified?.email) email = verified.email;
   }
   const owner = Boolean(email && email.toLowerCase() === cfg.ownerEmail.toLowerCase());
   if (
     !isPublic &&
     !owner &&
+    !isService &&
     (preview ||
       app.accessMode !== "allowlist" ||
       !app.allowlistEmails.some((e) => e.toLowerCase() === email))
@@ -146,7 +172,7 @@ export async function appIdentity(store: Store, slug: string, host: string, jwt:
     store.touchPreview(preview.id);
   return {
     email,
-    role: owner ? "owner" : "member",
+    role: owner ? "owner" : isService ? "service" : "member",
     feedback: preview?.runtime?.feedbackEnabled ?? app.feedbackEnabled,
   };
 }

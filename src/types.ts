@@ -28,6 +28,11 @@ export const SlugSchema = z
 export const AccessModeSchema = z.enum(["private", "allowlist", "public"]);
 export type AccessMode = z.infer<typeof AccessModeSchema>;
 
+export const PublicPathSchema = z
+  .string()
+  .regex(/^\/[a-zA-Z0-9._/*-]+$/, "Public path must start with / and use safe URL characters")
+  .refine((v) => !v.includes(".."), "Path traversal is not allowed");
+
 export const AppYamlSchema = z.object({
   schema: z.literal(1),
   name: SlugSchema,
@@ -58,7 +63,7 @@ export const AppYamlSchema = z.object({
   access: z
     .object({
       default: z.enum(["private", "gated", "allowlist", "public"]).default("private"),
-      public_paths: z.array(z.string()).default([]),
+      public_paths: z.array(PublicPathSchema).max(10).default([]),
       protected_paths: z.array(z.string()).default([]),
     })
     .default({ default: "private", public_paths: [], protected_paths: [] }),
@@ -102,6 +107,7 @@ export interface AppRecord {
   memory: string;
   accessMode: AccessMode;
   allowlistEmails: string[];
+  publicPaths?: string[];
   feedbackEnabled: boolean;
   activeSha: string | null;
   activeContainer: string | null;
@@ -115,7 +121,7 @@ export interface AppRecord {
 
 export type Runtime = Pick<
   AppRecord,
-  "port" | "healthcheck" | "dbMode" | "memory" | "feedbackEnabled"
+  "port" | "healthcheck" | "dbMode" | "memory" | "feedbackEnabled" | "publicPaths"
 > & { required: string[] };
 export interface DeployRecord {
   runtime?: Runtime;
@@ -152,6 +158,18 @@ export interface ScanRecord {
   transcript: string;
   createdAt: string;
   finishedAt: string | null;
+}
+
+export interface PublicFeedbackRecord {
+  id: string;
+  slug: string;
+  title: string;
+  body: string;
+  pageUrl: string | null;
+  viewport: string | null;
+  status: "open" | "promoted";
+  issueUrl: string | null;
+  createdAt: string;
 }
 
 export interface GitHubPulse {
