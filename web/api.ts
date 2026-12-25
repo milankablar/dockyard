@@ -1,5 +1,11 @@
 import { waitForJob } from "../src/client-job.ts";
-import type { AccessMode, DeployRecord, GitHubPulse, ScanRecord } from "../src/types.ts";
+import type {
+  AccessMode,
+  DeployRecord,
+  GitHubPulse,
+  PublicFeedbackRecord,
+  ScanRecord,
+} from "../src/types.ts";
 
 export interface StatusResponse {
   mode: "unconfigured" | "local" | "live";
@@ -27,6 +33,7 @@ export interface AppSummary {
   memory: string;
   accessMode: AccessMode;
   allowlistEmails: string[];
+  publicPaths?: string[];
   feedbackEnabled: boolean;
   activeSha: string | null;
   status: "idle" | "building" | "running" | "failed";
@@ -108,7 +115,29 @@ export const api = {
   appDetail: (slug: string) =>
     request<AppDetailResponse>("GET", `/api/apps/${encodeURIComponent(slug)}`),
   createApp: (body: Record<string, unknown>) =>
-    request<{ app: AppSummary }>("POST", "/api/apps", body),
+    request<{ app: AppSummary; webhookWired?: boolean; webhookWarning?: string }>(
+      "POST",
+      "/api/apps",
+      body,
+    ),
+  wireWebhook: (slug: string) =>
+    request<{ ok: boolean; created: boolean; id: number; url: string }>(
+      "POST",
+      `/api/apps/${encodeURIComponent(slug)}/webhook`,
+    ),
+  publicFeedback: (slug?: string) =>
+    request<{ items: PublicFeedbackRecord[] }>(
+      "GET",
+      slug ? `/api/feedback?slug=${encodeURIComponent(slug)}` : "/api/feedback",
+    ),
+  promoteFeedback: (id: string, label: "feedback" | "scope" | "build") =>
+    request<{ issue: { number: number; url: string }; item: PublicFeedbackRecord }>(
+      "POST",
+      `/api/feedback/${encodeURIComponent(id)}/promote`,
+      { label },
+    ),
+  dismissFeedback: (id: string) =>
+    request<{ ok: boolean }>("DELETE", `/api/feedback/${encodeURIComponent(id)}`),
   deleteApp: (slug: string) =>
     request<{ ok: boolean }>("DELETE", `/api/apps/${encodeURIComponent(slug)}`),
   deploy: (slug: string, kind: "prod" | "preview" = "prod", ref?: string) =>

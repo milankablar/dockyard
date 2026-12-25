@@ -264,8 +264,37 @@ test("origin, setup, access and disabled feedback checks apply before any mutati
     number: 1,
     url: "https://github.com/team/demo/issues/1",
   });
-  for (let i = 0; i < 10; i++) expect((await post()).status).toBe(201);
+  for (let i = 0; i < 5; i++) expect((await post()).status).toBe(201);
   expect((await post()).status).toBe(429);
+});
+
+test("deployApp enforces checkExposure when public_paths are configured and rejects protected_paths", async () => {
+  const { ctx, store, calls } = fixture();
+  ctx.checkout = async (_repo, _ref, dir) => {
+    writeFileSync(
+      join(dir, "app.yaml"),
+      "schema: 1\nname: demo\nruntime: {port: 3000, db: sqlite}\nenv: {required: [KEY]}\naccess: {default: private, protected_paths: [/admin]}",
+    );
+    return { sha, cloneLog: "ok" };
+  };
+  await expect(deployApp(ctx, prod)).rejects.toThrow(/protected_paths is unsupported/);
+
+  ctx.checkout = async (_repo, _ref, dir) => {
+    writeFileSync(
+      join(dir, "app.yaml"),
+      "schema: 1\nname: demo\nruntime: {port: 3000, db: sqlite}\nenv: {required: [KEY]}\naccess: {default: private, public_paths: [/api/public/*]}",
+    );
+    return { sha, cloneLog: "ok" };
+  };
+  let checkedExposure = false;
+  ctx.docker.checkExposure = async () => {
+    checkedExposure = true;
+  };
+  const done = await deployApp(ctx, prod);
+  expect(done.status).toBe("running");
+  expect(checkedExposure).toBe(true);
+  expect(store.getApp(slug)?.publicPaths).toEqual(["/api/public/*"]);
+  expect(calls.length).toBeGreaterThan(0);
 });
 
 test("invalid reports cannot turn into a passed status", () => {

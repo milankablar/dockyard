@@ -157,4 +157,29 @@ export class GitHubClient {
     });
     return { number: data.number, url: data.html_url };
   }
+
+  async ensureWebhook(
+    token: string,
+    repo: string,
+    webhookUrl: string,
+    secret: string,
+  ): Promise<{ created: boolean; id: number }> {
+    const { owner, name } = parseRepoFullName(repo);
+    const octokit = this.client(token);
+    const { data: hooks } = await octokit.rest.repos.listWebhooks({
+      owner,
+      repo: name,
+      per_page: 100,
+    });
+    const existing = hooks.find((h) => h.config?.url === webhookUrl);
+    if (existing) return { created: false, id: existing.id };
+    const { data: created } = await octokit.rest.repos.createWebhook({
+      owner,
+      repo: name,
+      active: true,
+      events: ["push", "pull_request"],
+      config: { url: webhookUrl, content_type: "json", secret },
+    });
+    return { created: true, id: created.id };
+  }
 }

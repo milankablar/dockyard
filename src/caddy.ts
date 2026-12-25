@@ -62,6 +62,7 @@ export function buildCaddyfile(input: CaddySyncInput): string {
         upstream: `${app.activeContainer}:${app.port}`,
         dockyardUpstream,
         isPublic: app.accessMode === "public",
+        publicPaths: app.accessMode === "public" ? [] : (app.publicPaths ?? []),
         feedbackEnabled: app.feedbackEnabled,
         slug: app.slug,
       }),
@@ -81,6 +82,7 @@ export function buildCaddyfile(input: CaddySyncInput): string {
         upstream: `${preview.containerName}:${preview.runtime?.port ?? app.port}`,
         dockyardUpstream,
         isPublic: false,
+        publicPaths: [],
         feedbackEnabled: preview.runtime?.feedbackEnabled ?? app.feedbackEnabled,
         slug: app.slug,
       }),
@@ -95,6 +97,7 @@ function renderAppBlock(opts: {
   upstream: string;
   dockyardUpstream: string;
   isPublic: boolean;
+  publicPaths: string[];
   feedbackEnabled: boolean;
   slug: string;
 }): string {
@@ -113,19 +116,24 @@ function renderAppBlock(opts: {
   }`
     : "";
 
-  return `http://${opts.host}:8080 {
-  route {
-  request_header -X-Dockyard-User-Email
-  request_header -X-Dockyard-User-Role
-  request_header -X-Dockyard-App-Slug
-  forward_auth ${opts.dockyardUpstream} {
+  const publicHandles = opts.publicPaths
+    .map(
+      (p) => `
+  handle ${p} {
+    reverse_proxy ${opts.upstream} {
+      lb_try_duration 5s
+      lb_try_interval 250ms
+      header_up -X-Dockyard-User-Email
+      header_up -X-Dockyard-User-Role
+${identityHeaders}
+    }
+  }`,
+    )
+    .join("");
+
+  const protectedBody = `  forward_auth ${opts.dockyardUpstream} {
     uri /internal/authorize/${opts.slug}
     copy_headers X-Dockyard-User-Email X-Dockyard-User-Role
-  }
-  header {
-    X-Content-Type-Options "nosniff"
-    X-Frame-Options "SAMEORIGIN"
-    Referrer-Policy "strict-origin-when-cross-origin"${robotsHeader}
   }${feedbackRoute}
 
   handle {
@@ -134,7 +142,29 @@ function renderAppBlock(opts: {
       lb_try_interval 250ms
 ${identityHeaders}
     }
+  }`;
+
+  const routing = opts.publicPaths.length
+    ? `${publicHandles}
+
+  handle {
+    route {
+${protectedBody}
+    }
+  }`
+    : protectedBody;
+
+  return `http://${opts.host}:8080 {
+  route {
+  request_header -X-Dockyard-User-Email
+  request_header -X-Dockyard-User-Role
+  request_header -X-Dockyard-App-Slug
+  header {
+    X-Content-Type-Options "nosniff"
+    X-Frame-Options "SAMEORIGIN"
+    Referrer-Policy "strict-origin-when-cross-origin"${robotsHeader}
   }
+${routing}
   }
 }`;
 }

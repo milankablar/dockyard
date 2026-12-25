@@ -243,6 +243,68 @@ export class DockerClient {
     if (res.exitCode) throw new Error("Failed to back up SQLite volume");
   }
 
+  async streamBackupTar(volume: string): Promise<ReadableStream<Uint8Array>> {
+    const args = [
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "-v",
+      `${volume}:/source:ro`,
+      "-v",
+      `${volume}_backup:/backup:ro`,
+      "--entrypoint",
+      "sh",
+      "caddy:2-alpine",
+      "-ec",
+      "if [ -f /backup/previous.tar ]; then cat /backup/previous.tar; else tar -cf - -C /source .; fi",
+    ];
+    if (this.execCmd !== runDockerCmd) {
+      const res = await this.execCmd(args, { timeoutMs: 120_000 });
+      if (res.exitCode !== 0) throw new Error(`Backup export failed: ${res.stderr.trim()}`);
+      return new Blob([res.stdout]).stream();
+    }
+    const proc = Bun.spawn(["docker", ...args], { stdout: "pipe", stderr: "pipe" });
+    const reader = proc.stdout.getReader();
+    const first = await reader.read();
+    if (first.done) {
+      const [stderr, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+      if (exitCode !== 0) throw new Error(`Backup export failed: ${stderr.trim() || exitCode}`);
+      return new Blob([]).stream();
+    }
+    return new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(first.value);
+        for (let r = await reader.read(); !r.done; r = await reader.read())
+          controller.enqueue(r.value);
+        controller.close();
+      },
+      cancel() {
+        proc.kill(9);
+      },
+    });
+  }
+
+  async pruneImages(keepImages: Set<string>): Promise<{ removed: string[] }> {
+    const res = await this.execCmd([
+      "image",
+      "ls",
+      "--format",
+      "{{.Repository}}:{{.Tag}}",
+      "dockyard/*",
+    ]);
+    const removed: string[] = [];
+    if (res.exitCode === 0) {
+      for (const ref of res.stdout.split("\n").map((s) => s.trim())) {
+        if (!ref || ref.endsWith(":<none>") || keepImages.has(ref)) continue;
+        if ((await this.execCmd(["image", "rm", ref])).exitCode === 0) removed.push(ref);
+      }
+    }
+    await this.execCmd(["image", "prune", "-f"], { timeoutMs: 120_000 });
+    await this.execCmd(["builder", "prune", "-f", "--keep-storage", "5gb"], { timeoutMs: 120_000 });
+    return { removed };
+  }
+
   async assertNonRoot(image: string) {
     const res = await this.execCmd(["image", "inspect", "--format", "{{.Config.User}}", image]);
     const user = res.stdout.trim().split(":")[0];

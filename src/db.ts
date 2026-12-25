@@ -6,6 +6,7 @@ import type {
   AppRecord,
   DeployRecord,
   PentestFinding,
+  PublicFeedbackRecord,
   ScanRecord,
   SystemConfig,
 } from "./types.ts";
@@ -20,6 +21,7 @@ interface AppRow {
   memory: string;
   access_mode: string;
   allowlist_json: string;
+  public_paths_json: string | null;
   feedback_enabled: number;
   active_sha: string | null;
   active_container: string | null;
@@ -59,6 +61,18 @@ interface ScanRow {
   finished_at: string | null;
 }
 
+interface PublicFeedbackRow {
+  id: string;
+  slug: string;
+  title: string;
+  body: string;
+  page_url: string | null;
+  viewport: string | null;
+  status: string;
+  issue_url: string | null;
+  created_at: string;
+}
+
 const DEFAULT_CONFIG: SystemConfig = {
   mode: "unconfigured",
   domain: "localhost",
@@ -80,6 +94,7 @@ export class Store {
     this.migrate();
     for (const [table, column] of [
       ["apps", "audience"],
+      ["apps", "public_paths_json"],
       ["deploys", "runtime_json"],
       ["deploys", "image"],
       ["deploys", "touched_at"],
@@ -144,6 +159,17 @@ export class Store {
         created_at TEXT NOT NULL,
         finished_at TEXT
       );
+      CREATE TABLE IF NOT EXISTS public_feedback (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL REFERENCES apps(slug) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL DEFAULT '',
+        page_url TEXT,
+        viewport TEXT,
+        status TEXT NOT NULL DEFAULT 'open',
+        issue_url TEXT,
+        created_at TEXT NOT NULL
+      );
     `);
   }
 
@@ -183,9 +209,9 @@ export class Store {
       .query(
         `INSERT INTO apps (
           slug, repo, branch, port, healthcheck, db_mode, memory, access_mode,
-          allowlist_json, feedback_enabled, active_sha, active_container, status,
+          allowlist_json, public_paths_json, feedback_enabled, active_sha, active_container, status,
           cf_access_app_id, audience, env_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO UPDATE SET
           repo = excluded.repo,
           branch = excluded.branch,
@@ -195,6 +221,7 @@ export class Store {
           memory = excluded.memory,
           access_mode = excluded.access_mode,
           allowlist_json = excluded.allowlist_json,
+          public_paths_json = excluded.public_paths_json,
           feedback_enabled = excluded.feedback_enabled,
           active_sha = excluded.active_sha,
           active_container = excluded.active_container,
@@ -213,6 +240,7 @@ export class Store {
         app.memory,
         app.accessMode,
         JSON.stringify(app.allowlistEmails),
+        JSON.stringify(app.publicPaths ?? []),
         app.feedbackEnabled ? 1 : 0,
         app.activeSha,
         app.activeContainer,
@@ -447,6 +475,56 @@ export class Store {
       .map(mapScan);
   }
 
+  insertPublicFeedback(i: PublicFeedbackRecord): void {
+    this.sqlite
+      .query(
+        "INSERT INTO public_feedback (id,slug,title,body,page_url,viewport,status,issue_url,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+      )
+      .run(i.id, i.slug, i.title, i.body, i.pageUrl, i.viewport, i.status, i.issueUrl, i.createdAt);
+  }
+
+  countOpenPublicFeedback(slug: string): number {
+    return (
+      this.sqlite
+        .query<{ n: number }, [string]>(
+          "SELECT COUNT(*) AS n FROM public_feedback WHERE slug = ? AND status = 'open'",
+        )
+        .get(slug)?.n ?? 0
+    );
+  }
+
+  listPublicFeedback(opts?: { slug?: string; includePromoted?: boolean }): PublicFeedbackRecord[] {
+    const where: string[] = [];
+    const params: string[] = [];
+    if (opts?.slug) {
+      where.push("slug = ?");
+      params.push(opts.slug);
+    }
+    if (!opts?.includePromoted) where.push("status = 'open'");
+    const sql = `SELECT * FROM public_feedback${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC, rowid DESC LIMIT 200`;
+    return this.sqlite
+      .query<PublicFeedbackRow, string[]>(sql)
+      .all(...params)
+      .map(mapPublicFeedback);
+  }
+
+  getPublicFeedback(id: string): PublicFeedbackRecord | null {
+    const row = this.sqlite
+      .query<PublicFeedbackRow, [string]>("SELECT * FROM public_feedback WHERE id = ?")
+      .get(id);
+    return row ? mapPublicFeedback(row) : null;
+  }
+
+  markPublicFeedbackPromoted(id: string, issueUrl: string): void {
+    this.sqlite
+      .query("UPDATE public_feedback SET status = 'promoted', issue_url = ? WHERE id = ?")
+      .run(issueUrl, id);
+  }
+
+  deletePublicFeedback(id: string): boolean {
+    return this.sqlite.query("DELETE FROM public_feedback WHERE id = ?").run(id).changes > 0;
+  }
+
   close(): void {
     this.sqlite.close();
   }
@@ -463,6 +541,7 @@ function mapApp(r: AppRow): AppRecord {
     memory: r.memory,
     accessMode: (r.access_mode as AccessMode) || "private",
     allowlistEmails: JSON.parse(r.allowlist_json) as string[],
+    publicPaths: r.public_paths_json ? (JSON.parse(r.public_paths_json) as string[]) : [],
     feedbackEnabled: r.feedback_enabled === 1,
     activeSha: r.active_sha,
     activeContainer: r.active_container,
@@ -504,5 +583,19 @@ function mapScan(r: ScanRow): ScanRecord {
     transcript: r.transcript,
     createdAt: r.created_at,
     finishedAt: r.finished_at,
+  };
+}
+
+function mapPublicFeedback(r: PublicFeedbackRow): PublicFeedbackRecord {
+  return {
+    id: r.id,
+    slug: r.slug,
+    title: r.title,
+    body: r.body,
+    pageUrl: r.page_url,
+    viewport: r.viewport,
+    status: r.status === "promoted" ? "promoted" : "open",
+    issueUrl: r.issue_url,
+    createdAt: r.created_at,
   };
 }

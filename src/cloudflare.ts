@@ -14,6 +14,8 @@ export interface CfContext {
   domain: string;
 }
 
+const DOCKYARD_POLICY_NAMES = new Set(["Dockyard Public Bypass", "Dockyard Allowlist"]);
+
 export class CloudflareClient {
   private readonly baseUrl = "https://api.cloudflare.com/client/v4";
 
@@ -189,11 +191,22 @@ export class CloudflareClient {
           appPayload,
         );
 
-    const policies = await this.req<Array<{ id: string; name: string }>>(
-      ctx.token,
-      "GET",
-      `/accounts/${ctx.accountId}/access/apps/${app.id}/policies`,
+    const policies = await this.req<
+      Array<{ id: string; name?: string; decision?: string; precedence?: number }>
+    >(ctx.token, "GET", `/accounts/${ctx.accountId}/access/apps/${app.id}/policies`);
+
+    // Preserve any non_identity / Service Auth or non-Dockyard policies intact.
+    const preserved = policies.filter(
+      (p) =>
+        p.decision === "non_identity" ||
+        (typeof p.name === "string" && p.name.length > 0 && !DOCKYARD_POLICY_NAMES.has(p.name)),
     );
+    const managed = policies.filter((p) => !preserved.includes(p));
+    const usedPrecedence = new Set(
+      preserved.map((p) => p.precedence).filter((n): n is number => typeof n === "number"),
+    );
+    let precedence = 1;
+    while (usedPrecedence.has(precedence)) precedence++;
 
     // Public apps use an explicit Cloudflare Access "bypass" policy so they override
     // the owner-only *.domain wildcard Access App while previews stay fail-closed.
@@ -202,13 +215,13 @@ export class CloudflareClient {
         ? {
             name: "Dockyard Public Bypass",
             decision: "bypass",
-            precedence: 1,
+            precedence,
             include: [{ everyone: {} }],
           }
         : {
             name: "Dockyard Allowlist",
             decision: "allow",
-            precedence: 1,
+            precedence,
             include: Array.from(
               new Set(
                 [opts.ownerEmail, ...(opts.mode === "allowlist" ? opts.allowlistEmails : [])]
@@ -218,18 +231,18 @@ export class CloudflareClient {
             ).map((email) => ({ email: { email } })),
           };
 
-    for (const stale of policies.slice(1)) {
+    for (const stale of managed.slice(1)) {
       await this.req(
         ctx.token,
         "DELETE",
         `/accounts/${ctx.accountId}/access/apps/${app.id}/policies/${stale.id}`,
       );
     }
-    if (policies[0]?.id) {
+    if (managed[0]?.id) {
       await this.req(
         ctx.token,
         "PUT",
-        `/accounts/${ctx.accountId}/access/apps/${app.id}/policies/${policies[0].id}`,
+        `/accounts/${ctx.accountId}/access/apps/${app.id}/policies/${managed[0].id}`,
         policyPayload,
       );
     } else {
@@ -242,6 +255,40 @@ export class CloudflareClient {
     }
 
     return { appId: app.id, aud: app.aud };
+  }
+
+  async syncPublicPathApps(
+    ctx: CfContext,
+    opts: { slug: string; hostname: string; ownerEmail: string; publicPaths: string[] },
+  ): Promise<void> {
+    const prefix = `Dockyard Public Path: ${opts.slug} `;
+    const existingApps = await this.req<Array<{ id: string; domain?: string; name?: string }>>(
+      ctx.token,
+      "GET",
+      `/accounts/${ctx.accountId}/access/apps`,
+    );
+    const owned = existingApps.filter((a) => a.name?.startsWith(prefix));
+    const desiredNames = new Set<string>();
+
+    for (const p of opts.publicPaths) {
+      const name = `${prefix}${p}`;
+      desiredNames.add(name);
+      const match = owned.find((a) => a.name === name);
+      await this.syncAccessApp(ctx, {
+        name,
+        hostname: `${opts.hostname}${p}`,
+        mode: "public",
+        ownerEmail: opts.ownerEmail,
+        allowlistEmails: [],
+        existingAppId: match?.id ?? null,
+      });
+    }
+
+    for (const stale of owned) {
+      if (!stale.name || !desiredNames.has(stale.name)) {
+        await this.deleteAccessApp(ctx, stale.id);
+      }
+    }
   }
 
   async waitForTunnel(ctx: CfContext, id: string) {

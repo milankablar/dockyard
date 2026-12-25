@@ -2,7 +2,13 @@ import path from "node:path";
 import { CaddyClient } from "./caddy.ts";
 import { CloudflareClient } from "./cloudflare.ts";
 import { Store } from "./db.ts";
-import { reapIdlePreviews, reconcileOnStartup, reconcileRoutes, retryCleanup } from "./deploy.ts";
+import {
+  pruneUnusedImages,
+  reapIdlePreviews,
+  reconcileOnStartup,
+  reconcileRoutes,
+  retryCleanup,
+} from "./deploy.ts";
 import { DockerClient } from "./docker.ts";
 import { GitHubClient } from "./github.ts";
 import { SecretBox } from "./secrets.ts";
@@ -74,6 +80,14 @@ if (requireProxy) {
     }
   }, 30000);
 }
+setInterval(
+  () => {
+    void pruneUnusedImages(deployCtx).catch((err) =>
+      console.warn("Daily image prune failed:", err instanceof Error ? err.message : err),
+    );
+  },
+  24 * 60 * 60 * 1000,
+);
 Bun.serve({
   port,
   hostname,
