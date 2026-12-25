@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 export interface CmdOutput {
   exitCode: number;
   stdout: string;
@@ -6,23 +7,21 @@ export interface CmdOutput {
 
 export type CmdRunner = (
   args: string[],
-  opts?: { cwd?: string; timeoutMs?: number },
+  opts?: { cwd?: string; timeoutMs?: number; env?: Record<string, string> },
 ) => Promise<CmdOutput>;
 
 export async function runDockerCmd(
   args: string[],
-  opts?: { cwd?: string; timeoutMs?: number },
+  opts?: { cwd?: string; timeoutMs?: number; env?: Record<string, string> },
 ): Promise<CmdOutput> {
   const proc = Bun.spawn(["docker", ...args], {
     cwd: opts?.cwd,
+    env: { ...process.env, ...opts?.env },
     stdout: "pipe",
     stderr: "pipe",
   });
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  if (opts?.timeoutMs) {
-    timer = setTimeout(() => proc.kill(), opts.timeoutMs);
-  }
+  const timer = setTimeout(() => proc.kill(9), opts?.timeoutMs ?? 30_000);
 
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
@@ -49,8 +48,49 @@ export interface RunContainerOpts {
 export class DockerClient {
   constructor(private readonly execCmd: CmdRunner = runDockerCmd) {}
 
-  async run(args: string[], opts?: { cwd?: string; timeoutMs?: number }): Promise<CmdOutput> {
+  async run(
+    args: string[],
+    opts?: { cwd?: string; timeoutMs?: number; env?: Record<string, string> },
+  ): Promise<CmdOutput> {
     return this.execCmd(args, opts);
+  }
+
+  async controlAddress(container: string, network: string) {
+    const res = await this.execCmd([
+      "inspect",
+      "-f",
+      `{{(index .NetworkSettings.Networks "${network}").IPAddress}}`,
+      container,
+    ]);
+    if (res.exitCode || !/^([0-9]{1,3}\.){3}[0-9]{1,3}$/.test(res.stdout.trim()))
+      throw new Error("Cannot resolve Caddy control address");
+    return res.stdout.trim();
+  }
+
+  async checkExposure(name: string, sha: string) {
+    const result = await this.execCmd(["inspect", "-f", "{{json .HostConfig}}", name]);
+    if (result.exitCode) throw new Error("Cannot verify container restrictions");
+    const cfg = JSON.parse(result.stdout);
+    if (
+      cfg.Privileged ||
+      cfg.CapAdd?.length ||
+      !cfg.CapDrop?.includes("ALL") ||
+      !cfg.SecurityOpt?.some((v: string) => v.startsWith("no-new-privileges")) ||
+      cfg.PidsLimit !== 256 ||
+      cfg.NetworkMode === "host" ||
+      Object.keys(cfg.PortBindings ?? {}).length ||
+      cfg.Binds?.some((v: string) => !v.endsWith(":/data"))
+    )
+      throw new Error("Container restrictions failed. Redeploy before widening access.");
+    const user = await this.execCmd([
+      "inspect",
+      "-f",
+      '{{.Config.User}} {{index .Config.Labels "dockyard.sha"}}',
+      name,
+    ]);
+    const [uid, label] = user.stdout.trim().split(" ");
+    if (user.exitCode || !uid || /^(root|0+)(:|$)/i.test(uid) || label !== sha)
+      throw new Error("Container identity mismatch");
   }
 
   async imageExists(tag: string): Promise<boolean> {
@@ -66,6 +106,15 @@ export class DockerClient {
   async ensureNetwork(name: string, internal = false): Promise<void> {
     const inspect = await this.execCmd(["network", "inspect", name]);
     if (inspect.exitCode === 0) return;
+    if (!internal && /^dockyard-(app|preview)-/.test(name)) {
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const subnet = `10.${randomInt(128, 240)}.${randomInt(256)}.${randomInt(16) * 16}/28`;
+        const made = await this.execCmd(["network", "create", "--subnet", subnet, name]);
+        if (!made.exitCode || made.stderr.includes("already exists")) return;
+        if (!made.stderr.includes("overlap")) throw new Error("App network creation failed");
+      }
+      throw new Error("No non-overlapping /28 available");
+    }
     const args = ["network", "create"];
     if (internal) args.push("--internal");
     args.push(name);
@@ -93,13 +142,12 @@ export class DockerClient {
       { timeoutMs: 10 * 60 * 1000 },
     );
     if (res.exitCode !== 0) {
-      throw new Error(`docker build failed:\n${res.stderr || res.stdout}`);
+      throw new Error("Docker build failed. Check the Dockerfile and build context.");
     }
     return `${res.stdout}\n${res.stderr}`.trim();
   }
 
   async startContainer(opts: RunContainerOpts): Promise<void> {
-    await this.stopAndRemove(opts.name);
     const args = [
       "run",
       "-d",
@@ -121,15 +169,22 @@ export class DockerClient {
     for (const [k, v] of Object.entries(opts.labels ?? {})) {
       args.push("--label", `${k}=${v}`);
     }
-    for (const [k, v] of Object.entries(opts.env)) {
-      args.push("-e", `${k}=${v}`);
+    for (const k of Object.keys(opts.env)) {
+      if (
+        !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(k) ||
+        /^(?:DOCKER_|LD_|BUILDKIT_|BUN_|PATH$|HOME$|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$|SSL_CERT_)/i.test(
+          k,
+        )
+      )
+        throw new Error(`Reserved environment key: ${k}`);
+      args.push("-e", k);
     }
     args.push(opts.image);
     if (opts.cmd?.length) {
       args.push(...opts.cmd);
     }
 
-    const res = await this.execCmd(args);
+    const res = await this.execCmd(args, { env: opts.env });
     if (res.exitCode !== 0) {
       throw new Error(`docker run ${opts.name} failed: ${res.stderr.trim()}`);
     }
@@ -151,7 +206,48 @@ export class DockerClient {
   }
 
   async stopAndRemove(name: string): Promise<void> {
-    await this.execCmd(["rm", "-f", name]);
+    const res = await this.execCmd(["rm", "-f", name]);
+    if (res.exitCode && !/no such container/i.test(res.stderr))
+      throw new Error(`Could not remove ${name}`);
+  }
+
+  async power(action: "stop" | "start", name: string) {
+    const res = await this.execCmd([action, name]);
+    if (res.exitCode) throw new Error(`Cannot ${action} ${name}`);
+  }
+
+  async persist(name: string) {
+    const res = await this.execCmd(["update", "--restart=unless-stopped", name]);
+    if (res.exitCode) throw new Error("Failed to set restart policy");
+  }
+
+  async snapshot(volume: string) {
+    const res = await this.execCmd(
+      [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "-v",
+        `${volume}:/source:ro`,
+        "-v",
+        `${volume}_backup:/backup`,
+        "--entrypoint",
+        "sh",
+        "caddy:2-alpine",
+        "-ec",
+        "tar -cf /backup/next.tar -C /source . && mv /backup/next.tar /backup/previous.tar",
+      ],
+      { timeoutMs: 120000 },
+    );
+    if (res.exitCode) throw new Error("Failed to back up SQLite volume");
+  }
+
+  async assertNonRoot(image: string) {
+    const res = await this.execCmd(["image", "inspect", "--format", "{{.Config.User}}", image]);
+    const user = res.stdout.trim().split(":")[0];
+    if (res.exitCode || !user || /^(root|0+)$/i.test(user))
+      throw new Error("App image must declare a non-root USER");
   }
 
   async execInContainer(
@@ -173,7 +269,7 @@ export class DockerClient {
     containerName: string,
     port: number,
     healthPath: string,
-    opts?: { timeoutMs?: number; probeContainer?: string },
+    opts?: { timeoutMs?: number; probeContainer?: string; expectedSha?: string },
   ): Promise<void> {
     const timeoutMs = opts?.timeoutMs ?? 45_000;
     const deadline = Date.now() + timeoutMs;
@@ -183,10 +279,17 @@ export class DockerClient {
     while (Date.now() < deadline) {
       if (opts?.probeContainer) {
         const res = await this.execCmd(
-          ["exec", opts.probeContainer, "wget", "-q", "-O", "/dev/null", "-T", "3", url],
+          ["exec", opts.probeContainer, "wget", "-q", "-O", "-", "-T", "3", url],
           { timeoutMs: 5_000 },
         );
-        if (res.exitCode === 0) return;
+        if (res.exitCode === 0) {
+          if (!opts.expectedSha) return;
+          try {
+            const body = JSON.parse(res.stdout);
+            if (body.ok === true && body.sha === opts.expectedSha) return;
+          } catch {}
+          throw new Error("Health response does not match release SHA");
+        }
         lastErr = res.stderr.trim() || `exit ${res.exitCode}`;
       } else {
         try {
@@ -209,28 +312,31 @@ export class DockerClient {
   ): Promise<void> {
     const name = "dockyard-cloudflared";
     if (!opts?.forceRestart && (await this.isContainerRunning(name))) {
-      await this.connectNetwork(name, controlNetwork).catch(() => {});
+      await this.connectNetwork(name, controlNetwork);
       return;
     }
     await this.stopAndRemove(name);
-    const res = await this.execCmd([
-      "run",
-      "-d",
-      "--name",
-      name,
-      "--restart",
-      "unless-stopped",
-      "--network",
-      controlNetwork,
-      "--cap-drop=ALL",
-      "--security-opt=no-new-privileges:true",
-      "cloudflare/cloudflared:latest",
-      "tunnel",
-      "--no-autoupdate",
-      "run",
-      "--token",
-      tunnelToken,
-    ]);
+    const res = await this.execCmd(
+      [
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--restart",
+        "unless-stopped",
+        "--network",
+        controlNetwork,
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        "-e",
+        "TUNNEL_TOKEN",
+        "cloudflare/cloudflared:latest",
+        "tunnel",
+        "--no-autoupdate",
+        "run",
+      ],
+      { env: { TUNNEL_TOKEN: tunnelToken }, timeoutMs: 120000 },
+    );
     if (res.exitCode !== 0) {
       throw new Error(`Failed to start cloudflared: ${res.stderr.trim()}`);
     }

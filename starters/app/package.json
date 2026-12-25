@@ -12,8 +12,9 @@
     "start": "bun run dist-server/index.js",
     "lint": "biome check .",
     "typecheck": "tsc --noEmit",
-    "test": "bun test",
-    "test:e2e": "playwright test"
+    "test": "bun test tests/contract.test.ts",
+    "test:e2e": "playwright test",
+    "verify": "bun run lint && bun run typecheck && bun run test && bun run build"
   },
   "dependencies": {
     "hono": "^4.7.7"

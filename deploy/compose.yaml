@@ -15,7 +15,7 @@ services:
           admin unix//run/caddy/admin.sock
         }
         :8080 {
-          reverse_proxy dockyard:3000
+          respond "Starting Dockyard" 503
         }
         EOF
         exec caddy run --config /tmp/Caddyfile --adapter caddyfile
@@ -24,7 +24,8 @@ services:
     volumes:
       - caddy_admin:/run/caddy
     networks:
-      - dockyard_control
+      dockyard_control:
+        gw_priority: 1
 
   dockyard:
     image: ${DOCKYARD_IMAGE:-ghcr.io/milankablar/dockyard:latest}
@@ -33,10 +34,14 @@ services:
       dockerfile: deploy/Dockerfile
     container_name: ${DOCKYARD_CONTAINER:-dockyard}
     restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       - caddy
     environment:
       PORT: "3000"
+      DOCKYARD_VOLUME_PREFIX: "${DOCKYARD_VOLUME_PREFIX:-dockyard}"
+      DOCKYARD_HTTP_PORT: "${DOCKYARD_HTTP_PORT:-8080}"
       DOCKYARD_CADDY_CONTAINER: "${DOCKYARD_CADDY_CONTAINER:-dockyard-caddy}"
       DOCKYARD_UPSTREAM: "dockyard:3000"
       DOCKYARD_CONTROL_NETWORK: "${DOCKYARD_CONTROL_NETWORK:-dockyard_control}"

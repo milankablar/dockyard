@@ -17,7 +17,7 @@ export function verifyWebhookSignature(
   signatureHeader: string | undefined,
   secret: string,
 ): boolean {
-  if (!signatureHeader || !secret || !signatureHeader.startsWith("sha256=")) {
+  if (!signatureHeader || !secret || !/^sha256=[0-9a-f]{64}$/.test(signatureHeader)) {
     return false;
   }
   const expected = `sha256=${crypto.createHmac("sha256", secret).update(rawBody).digest("hex")}`;
@@ -27,7 +27,7 @@ export function verifyWebhookSignature(
 
 export class GitHubClient {
   private client(token: string): Octokit {
-    return new Octokit({ auth: token });
+    return new Octokit({ auth: token, request: { timeout: 15000 } });
   }
 
   async verifyToken(token: string): Promise<{ login: string }> {

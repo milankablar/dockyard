@@ -1,3 +1,4 @@
+import { waitForJob } from "../src/client-job.ts";
 import type { AccessMode, DeployRecord, GitHubPulse, ScanRecord } from "../src/types.ts";
 
 export interface StatusResponse {
@@ -12,7 +13,6 @@ export interface StatusResponse {
     model: string;
     image: string;
     hasApiKey: boolean;
-    autoOnPublic: boolean;
   };
   commitSha: string;
 }
@@ -38,6 +38,7 @@ export interface AppSummary {
 }
 
 export interface AppDetailResponse {
+  canRollback: boolean;
   app: AppSummary;
   deploys: DeployRecord[];
   scans: ScanRecord[];
@@ -60,7 +61,12 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: unknown };
+  if (!res.headers.get("content-type")?.includes("application/json"))
+    throw new ApiError(
+      res.status,
+      "HQ returned an unexpected response. Sign in again or check the proxy.",
+    );
+  const data = (await res.json()) as T & { error?: unknown };
   if (!res.ok) {
     const err =
       typeof data.error === "string"
@@ -70,6 +76,8 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
           : `Request failed (${res.status})`;
     throw new ApiError(res.status, err);
   }
+  if (res.status === 202 && "job" in data && typeof data.job === "string")
+    return waitForJob<T>(data.job, path, (url) => request("GET", url));
   return data;
 }
 

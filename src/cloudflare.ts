@@ -4,6 +4,7 @@ interface CfEnvelope<T> {
   success: boolean;
   errors?: Array<{ message: string }>;
   result: T;
+  result_info?: { total_pages?: number; page?: number };
 }
 
 export interface CfContext {
@@ -21,6 +22,7 @@ export class CloudflareClient {
   private async req<T>(token: string, method: string, path: string, body?: unknown): Promise<T> {
     const res = await this.fetchFn(`${this.baseUrl}${path}`, {
       method,
+      signal: AbortSignal.timeout(15000),
       headers: {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
@@ -31,6 +33,17 @@ export class CloudflareClient {
     if (!res.ok || !json.success) {
       const msg = json.errors?.map((e) => e.message).join("; ") || `HTTP ${res.status}`;
       throw new Error(`Cloudflare API ${method} ${path} failed: ${msg}`);
+    }
+    const page = json.result_info?.page ?? 1;
+    if (
+      method === "GET" &&
+      Array.isArray(json.result) &&
+      page < (json.result_info?.total_pages ?? 1)
+    ) {
+      const next = new URL(this.baseUrl + path);
+      next.searchParams.set("page", String(page + 1));
+      const more = await this.req<unknown[]>(token, method, path.split("?")[0] + next.search);
+      json.result.push(...more);
     }
     return json.result;
   }
@@ -109,12 +122,14 @@ export class CloudflareClient {
   }
 
   private async upsertCname(ctx: CfContext, name: string, target: string): Promise<void> {
-    const existing = await this.req<Array<{ id: string }>>(
+    const existing = await this.req<Array<{ id: string; content?: string }>>(
       ctx.token,
       "GET",
       `/zones/${ctx.zoneId}/dns_records?type=CNAME&name=${encodeURIComponent(name)}`,
     );
     const payload = { type: "CNAME", name, content: target, proxied: true, ttl: 1 };
+    if (existing[0]?.content && existing[0].content !== target)
+      throw new Error("DNS name already points elsewhere");
     if (existing[0]?.id) {
       await this.req(
         ctx.token,
@@ -138,16 +153,18 @@ export class CloudflareClient {
       existingAppId: string | null;
     },
   ): Promise<{ appId: string | null; aud: string | null }> {
-    let appId = opts.existingAppId;
-    if (!appId) {
-      const existingApps = await this.req<Array<{ id: string; domain?: string }>>(
+    let appId: string | undefined;
+    {
+      const existingApps = await this.req<Array<{ id: string; domain?: string; name?: string }>>(
         ctx.token,
         "GET",
         `/accounts/${ctx.accountId}/access/apps`,
-      ).catch(() => []);
+      );
       const found = existingApps.find(
         (a) => a.domain?.toLowerCase() === opts.hostname.toLowerCase(),
       );
+      if (found?.name && found.id !== opts.existingAppId && found.name !== opts.name)
+        throw new Error("Another Access application owns this hostname");
       if (found) appId = found.id;
     }
 
@@ -201,6 +218,13 @@ export class CloudflareClient {
             ).map((email) => ({ email: { email } })),
           };
 
+    for (const stale of policies.slice(1)) {
+      await this.req(
+        ctx.token,
+        "DELETE",
+        `/accounts/${ctx.accountId}/access/apps/${app.id}/policies/${stale.id}`,
+      );
+    }
     if (policies[0]?.id) {
       await this.req(
         ctx.token,
@@ -218,6 +242,19 @@ export class CloudflareClient {
     }
 
     return { appId: app.id, aud: app.aud };
+  }
+
+  async waitForTunnel(ctx: CfContext, id: string) {
+    for (let i = 0; i < 20; i++) {
+      const tunnel = await this.req<{ status: string }>(
+        ctx.token,
+        "GET",
+        `/accounts/${ctx.accountId}/cfd_tunnel/${id}`,
+      );
+      if (tunnel.status === "healthy") return;
+      await Bun.sleep(1500);
+    }
+    throw new Error("Tunnel did not become healthy");
   }
 
   async deleteAccessApp(ctx: CfContext, appId: string): Promise<void> {

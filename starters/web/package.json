@@ -9,8 +9,9 @@
     "preview": "vite preview --host 0.0.0.0 --port 8080",
     "lint": "biome check .",
     "typecheck": "tsc --noEmit",
-    "test": "bun test",
-    "test:e2e": "playwright test"
+    "test": "bun test tests/contract.test.ts",
+    "test:e2e": "playwright test",
+    "verify": "bun run lint && bun run typecheck && bun run test && bun run build"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.0.0",

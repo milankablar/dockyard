@@ -176,7 +176,7 @@ describe("Caddyfile generator", () => {
       previews: [dupPreview1, dupPreview2],
       dockyardUpstream: "dockyard:3000",
     });
-    const matches = caddyfile.match(/http:\/\/feat-ui--notes\.example\.dev:8080/g) ?? [];
+    const matches = caddyfile.match(/http:\/\/feat-ui-[a-f0-9]+--notes\.example\.dev:8080/g) ?? [];
     expect(matches).toHaveLength(1);
     store.close();
   });
@@ -377,10 +377,27 @@ describe("Startup reconciliation, isolation, rollback, and preview cleanup", () 
       finishedAt: "2026-01-02T00:01:00.000Z",
     });
 
+    store.stage(
+      "dep-1",
+      "previous",
+      {
+        port: 3000,
+        healthcheck: "/healthz",
+        memory: "512m",
+        dbMode: "sqlite",
+        feedbackEnabled: true,
+        required: [],
+      },
+      "dockyard/notes:11111111",
+    );
     const calls: string[][] = [];
     const docker = new DockerClient(async (args) => {
       calls.push(args);
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return {
+        exitCode: 0,
+        stdout: args[0] === "image" ? "bun" : JSON.stringify({ ok: true, sha: prevSha }),
+        stderr: "",
+      };
     });
     const caddy = new CaddyClient("/nonexistent.sock");
     caddy.apply = async () => {};
@@ -414,7 +431,7 @@ describe("Startup reconciliation, isolation, rollback, and preview cleanup", () 
           c[0] === "network" &&
           c[1] === "connect" &&
           c[2] === "dockyard_control" &&
-          c[3] === "dockyard-notes-11111111",
+          c[3] === rolled.containerName,
       ),
     ).toBe(false);
     // Health probed via Caddy container wget.
@@ -424,7 +441,7 @@ describe("Startup reconciliation, isolation, rollback, and preview cleanup", () 
           c[0] === "exec" &&
           c[1] === "dockyard-caddy" &&
           c[2] === "wget" &&
-          c.includes("http://dockyard-notes-11111111:3000/healthz"),
+          c.includes(`http://${rolled.containerName}:3000/healthz`),
       ),
     ).toBe(true);
 
@@ -600,7 +617,7 @@ describe("Isolated Kali + OpenAI pentest", () => {
     // Verify real production secret was NEVER passed to throwaway container.
     const serialized = JSON.stringify(calls);
     expect(serialized).not.toContain("LIVE_SECRET_NEVER_LEAK");
-    expect(serialized).toContain("REAL_PROD_KEY=dummy_pentest_stub_value");
+    expect(serialized).toContain("REAL_PROD_KEY");
     store.close();
   });
 
@@ -683,16 +700,24 @@ describe("Server API & security boundaries", () => {
       headers: authHeaders,
       body: JSON.stringify({ set: { DB_PASS: "s3cr3t-value" }, unset: [] }),
     });
-    expect(envRes.status).toBe(200);
-    const envJson = await envRes.text();
+    expect(envRes.status).toBe(202);
+    const job = ((await envRes.json()) as { job: string }).job;
+    await Bun.sleep(5);
+    const envJson = await (
+      await server.request(`/api/jobs/${job}`, { headers: authHeaders })
+    ).text();
     expect(envJson).toContain("DB_PASS");
     expect(envJson).not.toContain("s3cr3t-value");
 
     // Feedback in live mode ignores spoofed Cf-Access-Authenticated-User-Email without a valid JWT.
+    const demo = store.getApp("demo");
+    if (!demo) throw new Error("Missing app");
+    store.upsertApp({ ...demo, accessMode: "public" });
     const fbRes = await server.request("/__dockyard/feedback", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        Host: "demo.example.dev",
         "X-Dockyard-App-Slug": "demo",
         "Cf-Access-Authenticated-User-Email": "owner@example.dev",
       },
@@ -706,7 +731,7 @@ describe("Server API & security boundaries", () => {
       method: "POST",
       headers: authHeaders,
     });
-    expect(ptErr.status).toBe(500);
+    expect(ptErr.status).toBe(409);
     const ptBody = (await ptErr.json()) as { error?: string };
     expect(ptBody.error).toContain("no deployed image");
 

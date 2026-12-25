@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { AppRecord, DeployRecord, SystemConfig } from "./types.ts";
 
 export interface CaddySyncInput {
+  bind?: string;
   config: SystemConfig;
   apps: AppRecord[];
   previews: DeployRecord[];
@@ -17,7 +18,7 @@ export function formatPreviewLabel(slug: string, ref: string): string {
   const base = clean || "preview";
   // DNS labels are max 63 chars; reserve room for "--<slug>" (slug max 40 chars -> >= 21 chars for ref).
   const maxRefLen = Math.max(8, 63 - 2 - slug.length);
-  if (base.length <= maxRefLen) {
+  if (base.length <= maxRefLen && ref === base) {
     return `${base}--${slug}`;
   }
   const hash = crypto.createHash("sha256").update(ref).digest("hex").slice(0, 6);
@@ -38,10 +39,12 @@ export function buildCaddyfile(input: CaddySyncInput): string {
   const blocks: string[] = [
     `{
   auto_https off
+  ${input.bind ? `default_bind ${input.bind}` : ""}
   admin unix//run/caddy/admin.sock
 }`,
     `http://${hqHost}:8080, http://localhost:8080, http://127.0.0.1:8080 {
   reverse_proxy ${dockyardUpstream} {
+    header_up -X-Dockyard-App-Slug
     header_up -X-Dockyard-User-Email
     header_up -X-Dockyard-User-Role
   }
@@ -49,7 +52,7 @@ export function buildCaddyfile(input: CaddySyncInput): string {
   ];
 
   for (const app of apps) {
-    if (!app.activeContainer || app.status !== "running") continue;
+    if (!app.activeContainer || app.status === "idle") continue;
     const host = `${app.slug}.${domain}`;
     if (seenHosts.has(host)) continue;
     seenHosts.add(host);
@@ -75,10 +78,10 @@ export function buildCaddyfile(input: CaddySyncInput): string {
     blocks.push(
       renderAppBlock({
         host,
-        upstream: `${preview.containerName}:${app.port}`,
+        upstream: `${preview.containerName}:${preview.runtime?.port ?? app.port}`,
         dockyardUpstream,
         isPublic: false,
-        feedbackEnabled: app.feedbackEnabled,
+        feedbackEnabled: preview.runtime?.feedbackEnabled ?? app.feedbackEnabled,
         slug: app.slug,
       }),
     );
@@ -96,26 +99,29 @@ function renderAppBlock(opts: {
   slug: string;
 }): string {
   const robotsHeader = opts.isPublic ? "" : `\n    X-Robots-Tag "noindex, nofollow"`;
-  const identityHeaders = opts.isPublic
-    ? `      header_up -X-Dockyard-User-Email
-      header_up -X-Dockyard-User-Role
-      header_up -Cf-Access-Authenticated-User-Email`
-    : `      header_up -X-Dockyard-User-Email
-      header_up -X-Dockyard-User-Role
-      header_up X-Dockyard-User-Email {http.request.header.Cf-Access-Authenticated-User-Email}`;
-  const feedbackStrip = opts.isPublic
-    ? `\n      header_up -Cf-Access-Authenticated-User-Email`
-    : "";
+  const identityHeaders = `      header_up -Cf-Access-Authenticated-User-Email
+      header_up -Cf-Access-Jwt-Assertion
+      header_up -X-Dockyard-App-Slug
+      header_up Cookie "(^|; *)CF_Authorization=[^;]*" ""`;
+
   const feedbackRoute = opts.feedbackEnabled
     ? `
   handle /__dockyard/* {
     reverse_proxy ${opts.dockyardUpstream} {
-      header_up X-Dockyard-App-Slug ${opts.slug}${feedbackStrip}
+      header_up X-Dockyard-App-Slug ${opts.slug}
     }
   }`
     : "";
 
   return `http://${opts.host}:8080 {
+  route {
+  request_header -X-Dockyard-User-Email
+  request_header -X-Dockyard-User-Role
+  request_header -X-Dockyard-App-Slug
+  forward_auth ${opts.dockyardUpstream} {
+    uri /internal/authorize/${opts.slug}
+    copy_headers X-Dockyard-User-Email X-Dockyard-User-Role
+  }
   header {
     X-Content-Type-Options "nosniff"
     X-Frame-Options "SAMEORIGIN"
@@ -129,6 +135,7 @@ function renderAppBlock(opts: {
 ${identityHeaders}
     }
   }
+  }
 }`;
 }
 
@@ -141,8 +148,10 @@ export class CaddyClient {
       method: "POST",
       headers: { "Content-Type": "text/caddyfile" },
       body: caddyfile,
+      signal: AbortSignal.timeout(10000),
       unix: socketPath,
     } as RequestInit);
+    if (res.ok) await res.arrayBuffer();
     if (!res.ok) {
       const text = await res.text();
       throw new Error(`Caddy reload failed (${res.status}): ${text}`);

@@ -2,20 +2,18 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { normalizeAccessMode, parseAppYaml } from "./app-yaml.ts";
-import {
-  buildCaddyfile,
-  type CaddyClient,
-  formatPreviewHost,
-  formatPreviewLabel,
-} from "./caddy.ts";
+import { parseAppYaml } from "./app-yaml.ts";
+import { buildCaddyfile, type CaddyClient, formatPreviewHost } from "./caddy.ts";
 import type { CloudflareClient } from "./cloudflare.ts";
 import type { Store } from "./db.ts";
 import type { DockerClient } from "./docker.ts";
+import { serialize } from "./locks.ts";
 import type { SecretBox } from "./secrets.ts";
-import type { AppRecord, DeployRecord } from "./types.ts";
+import { cloneRepo, Ref, Sha } from "./source.ts";
+import type { AppRecord, DeployRecord, Runtime, SystemConfig } from "./types.ts";
 
 export interface DeployContext {
+  requireProxy?: boolean;
   store: Store;
   secrets: SecretBox;
   docker: DockerClient;
@@ -25,38 +23,67 @@ export interface DeployContext {
   dockyardUpstream: string;
   controlNetwork: string;
   dataVolumePrefix: string;
+  checkout?: typeof cloneRepo;
 }
 
-const appLocks = new Map<string, Promise<unknown>>();
+export { cloneRepo };
+export const withAppLock = <T>(slug: string, fn: () => Promise<T>) => serialize(`app:${slug}`, fn);
+const routes = <T>(fn: () => Promise<T>) => serialize("routes", fn);
+export const localSuffix = () => `:${process.env.DOCKYARD_HTTP_PORT || "8080"}`;
 
-function withAppLock<T>(slug: string, fn: () => Promise<T>): Promise<T> {
-  const prev = appLocks.get(slug) ?? Promise.resolve();
-  const next = prev.catch(() => {}).then(fn);
-  const tail = next.finally(() => {
-    if (appLocks.get(slug) === tail) appLocks.delete(slug);
+interface Change {
+  config?: SystemConfig;
+  app?: AppRecord;
+  preview?: DeployRecord;
+  removeSlug?: string;
+  removePreviews?: string[];
+}
+
+async function apply(ctx: DeployContext, change: Change = {}) {
+  const apps = ctx.store
+    .listApps()
+    .filter((a) => a.slug !== change.removeSlug)
+    .map((a) => (a.slug === change.app?.slug ? change.app : a));
+  const previews = ctx.store
+    .listActivePreviews()
+    .filter((d) => d.slug !== change.removeSlug && !change.removePreviews?.includes(d.id));
+  if (change.preview) previews.unshift(change.preview);
+  await ctx.caddy.apply(
+    buildCaddyfile({
+      bind: ctx.requireProxy
+        ? await ctx.docker.controlAddress(ctx.caddyContainer, ctx.controlNetwork)
+        : undefined,
+      apps,
+      previews,
+      config: change.config ?? ctx.store.getConfig(),
+      dockyardUpstream: ctx.dockyardUpstream,
+    }),
+  );
+}
+
+// Serialize across slugs because Caddy swaps the complete route table.
+async function publish(ctx: DeployContext, change: Change, commit: () => void) {
+  return routes(async () => {
+    try {
+      await apply(ctx, change);
+      ctx.store.sqlite.transaction(commit)();
+    } catch (error) {
+      await apply(ctx).catch(() => console.warn("Route restoration pending reconciliation"));
+      throw error;
+    }
   });
-  appLocks.set(slug, tail);
-  return next;
 }
-
-export async function syncCaddy(ctx: DeployContext): Promise<void> {
-  const caddyfile = buildCaddyfile({
-    config: ctx.store.getConfig(),
-    apps: ctx.store.listApps(),
-    previews: ctx.store.listActivePreviews(),
-    dockyardUpstream: ctx.dockyardUpstream,
-  });
-  await ctx.caddy.apply(caddyfile);
-}
+export const syncCaddy = (ctx: DeployContext, config?: SystemConfig) =>
+  routes(() => apply(ctx, { config }));
 
 export async function syncCloudflareAccessForApp(
   ctx: DeployContext,
   app: AppRecord,
 ): Promise<AppRecord> {
   const cfg = ctx.store.getConfig();
-  if (cfg.mode !== "live" || !cfg.cfTokenEnc || !cfg.cfAccountId || !cfg.cfZoneId) {
-    return app;
-  }
+  if (cfg.mode !== "live") return app;
+  if (!cfg.cfTokenEnc || !cfg.cfAccountId || !cfg.cfZoneId)
+    throw new Error("Cloudflare configuration incomplete");
   const token = ctx.secrets.decrypt(cfg.cfTokenEnc);
   const res = await ctx.cloudflare.syncAccessApp(
     { token, accountId: cfg.cfAccountId, zoneId: cfg.cfZoneId, domain: cfg.domain },
@@ -69,7 +96,8 @@ export async function syncCloudflareAccessForApp(
       existingAppId: app.cfAccessAppId,
     },
   );
-  return ctx.store.upsertApp({ ...app, cfAccessAppId: res.appId });
+  if (!res.appId || !res.aud) throw new Error("Missing Cloudflare app identity");
+  return { ...app, cfAccessAppId: res.appId, audience: res.aud };
 }
 
 export async function deleteCloudflareAccessForApp(
@@ -93,178 +121,173 @@ export async function deleteCloudflareAccessForApp(
   );
 }
 
-export async function reconcileOnStartup(
+interface ReleaseRequest {
+  slug: string;
+  kind: "prod" | "preview";
+  ref?: string;
+  sha?: string;
+  useExistingImage?: boolean;
+  sourceRef?: string;
+}
+
+export function deployApp(ctx: DeployContext, opts: ReleaseRequest) {
+  return withAppLock(opts.slug, () => release(ctx, opts));
+}
+
+const now = () => new Date().toISOString();
+const network = (slug: string, preview = false) =>
+  `dockyard-${preview ? "preview-" : "app-"}${slug}`;
+
+async function prepare(
   ctx: DeployContext,
-  opts?: { caddyRetries?: number; retryDelayMs?: number },
-): Promise<{
-  interrupted: { deploys: number; scans: number };
-  networksConnected: number;
-  caddySynced: boolean;
-}> {
-  const interrupted = ctx.store.failInterruptedRuns();
+  app: AppRecord,
+  opts: ReleaseRequest,
+  dir: string,
+  ref: string,
+  id: string,
+) {
   const cfg = ctx.store.getConfig();
-  let networksConnected = 0;
-
-  for (const app of ctx.store.listApps()) {
-    if (!app.activeContainer) continue;
-    const net = `dockyard-app-${app.slug}`;
-    await ctx.docker.ensureNetwork(net).catch(() => {});
-    await ctx.docker
-      .connectNetwork(ctx.caddyContainer, net)
-      .then(() => {
-        networksConnected++;
-      })
-      .catch(() => {});
-  }
-
-  if (cfg.mode === "live" && cfg.cfTunnelTokenEnc) {
-    const tunnelToken = ctx.secrets.decrypt(cfg.cfTunnelTokenEnc);
-    await ctx.docker.ensureCloudflared(tunnelToken, ctx.controlNetwork).catch(() => {});
-  }
-
-  const retries = opts?.caddyRetries ?? 10;
-  const delayMs = opts?.retryDelayMs ?? 1_000;
-  let caddySynced = false;
-  for (let i = 0; i < retries; i++) {
-    try {
-      await syncCaddy(ctx);
-      caddySynced = true;
-      break;
-    } catch {
-      if (i < retries - 1) await Bun.sleep(delayMs);
+  if (opts.useExistingImage && opts.sha) {
+    const sha = Sha.parse(opts.sha);
+    const prior = ctx.store.releaseBySha(app.slug, sha);
+    if (!prior) throw new Error("Rollback target is not a successful production release");
+    if (prior.image && prior.runtime && (await ctx.docker.imageExists(prior.image))) {
+      return { sha, image: prior.image, runtime: prior.runtime };
     }
   }
-
-  return { interrupted, networksConnected, caddySynced };
+  const token = cfg.githubTokenEnc ? ctx.secrets.decrypt(cfg.githubTokenEnc) : "";
+  const { sha } = await (ctx.checkout ?? cloneRepo)(app.repo, opts.sourceRef ?? ref, dir, token);
+  if (opts.sha && sha !== opts.sha) throw new Error("Ref changed since delivery");
+  const file = path.join(dir, "app.yaml");
+  if (!fs.lstatSync(file).isFile()) throw new Error("app.yaml must be a regular file");
+  const manifest = parseAppYaml(fs.readFileSync(file, "utf8"));
+  if (manifest.access.public_paths.length || manifest.access.protected_paths.length)
+    throw new Error("Per-path access rules are unsupported. Use an app-wide policy in HQ.");
+  const { db, ...runtime } = manifest.runtime;
+  const settings = {
+    ...runtime,
+    dbMode: db,
+    feedbackEnabled: manifest.feedback,
+    required: manifest.env.required,
+  };
+  if (opts.kind === "prod") checkEnv(app, settings);
+  const image = `dockyard/${app.slug}:${sha}-${id}`;
+  await ctx.docker.build({ contextDir: dir, tag: image, sha });
+  return { sha, image, runtime: settings };
 }
 
-export async function deployApp(
-  ctx: DeployContext,
-  opts: {
-    slug: string;
-    kind: "prod" | "preview";
-    ref?: string;
-    sha?: string;
-    useExistingImage?: boolean;
-  },
-): Promise<DeployRecord> {
-  return withAppLock(opts.slug, () => deployAppLocked(ctx, opts));
+function checkEnv(app: AppRecord, runtime: Runtime) {
+  const missing = runtime.required.filter((k) => !Object.hasOwn(app.envEnc, k));
+  if (missing.length) throw new Error(`Missing required secrets: ${missing.join(", ")}`);
 }
 
-async function deployAppLocked(
-  ctx: DeployContext,
-  opts: {
-    slug: string;
-    kind: "prod" | "preview";
-    ref?: string;
-    sha?: string;
-    useExistingImage?: boolean;
-  },
-): Promise<DeployRecord> {
-  const app = ctx.store.getApp(opts.slug);
-  if (!app) throw new Error(`Unknown app "${opts.slug}"`);
+async function collect(ctx: DeployContext, slug: string) {
+  for (const retired of ctx.store.retired()) {
+    if (retired.slug !== slug) continue;
+    await ctx.docker.stopAndRemove(retired.name);
+    ctx.store.forget(retired.name);
+  }
+}
 
-  const cfg = ctx.store.getConfig();
-  const ref = opts.ref || app.branch || "main";
-  const deployId = crypto.randomBytes(6).toString("hex");
-  const now = new Date().toISOString();
+export async function retryCleanup(ctx: DeployContext) {
+  const slugs = new Set(ctx.store.retired().map((row) => row.slug));
+  for (const slug of slugs) await withAppLock(slug, () => collect(ctx, slug));
+}
 
+export function rollback(ctx: DeployContext, slug: string) {
+  return withAppLock(slug, async () => {
+    const app = ctx.store.getApp(slug);
+    const prev = app && ctx.store.previousRelease(slug, app.activeSha);
+    if (!prev) throw new Error("No previous production release");
+    return release(ctx, {
+      slug,
+      kind: "prod",
+      ref: prev.sha,
+      sha: prev.sha,
+      useExistingImage: true,
+    });
+  });
+}
+
+async function release(ctx: DeployContext, opts: ReleaseRequest): Promise<DeployRecord> {
+  const { store, docker } = ctx;
+  const app = store.getApp(opts.slug);
+  if (!app) throw new Error("Unknown app");
+  if (store.unfinished().some((d) => d.slug === app.slug))
+    throw new Error("Recovery pending. Restart HQ to reconcile the previous release.");
+  await collect(ctx, app.slug);
+  const preview = opts.kind === "preview";
+  const cfg = store.getConfig();
+  const ref = Ref.parse(opts.ref ?? app.branch);
+  const id = crypto.randomBytes(8).toString("hex");
+  const name = `dockyard-${preview ? "preview-" : ""}${app.slug}-${id}`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dockyard-build-"));
   const record: DeployRecord = {
-    id: deployId,
+    id,
     slug: app.slug,
     kind: opts.kind,
     ref,
-    sha: opts.sha || "head",
+    sha: opts.sha ?? "head",
     status: "building",
     containerName: null,
     url: null,
-    log: "",
-    createdAt: now,
+    log: "Preparing release",
+    createdAt: now(),
     finishedAt: null,
   };
-  ctx.store.insertDeploy(record);
-  if (opts.kind === "prod") {
-    ctx.store.upsertApp({ ...app, status: "building" });
-  }
-
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `dockyard-build-${app.slug}-`));
-  const logs: string[] = [];
-
+  store.insertDeploy(record);
+  let paused = false;
+  let staged = false;
+  let committed = false;
+  const old = app.activeContainer;
+  const steps: string[] = [];
   try {
-    let currentApp = app;
-    let sha = opts.sha ?? "";
-    let imageTag = "";
-    const canReuseSha = Boolean(opts.useExistingImage && sha && /^[0-9a-f]{7,40}$/i.test(sha));
-
-    if (canReuseSha) {
-      const candidateTag = `dockyard/${app.slug}:${sha.slice(0, 8)}`;
-      if (await ctx.docker.imageExists(candidateTag)) {
-        imageTag = candidateTag;
-        logs.push(`Reusing existing image ${imageTag} for rollback.`);
-      }
-    }
-
-    if (!imageTag) {
-      const ghToken = cfg.githubTokenEnc ? ctx.secrets.decrypt(cfg.githubTokenEnc) : "";
-      const cloned = await cloneRepo(app.repo, ref, tmpDir, ghToken);
-      sha = cloned.sha;
-      logs.push(cloned.cloneLog);
-
-      const yamlPath = path.join(tmpDir, "app.yaml");
-      if (fs.existsSync(yamlPath)) {
-        const parsed = parseAppYaml(fs.readFileSync(yamlPath, "utf8"));
-        currentApp = ctx.store.upsertApp({
-          ...currentApp,
-          port: parsed.runtime.port,
-          healthcheck: parsed.runtime.healthcheck,
-          dbMode: parsed.runtime.db,
-          memory: parsed.runtime.memory,
-          feedbackEnabled: parsed.feedback,
-          accessMode:
-            currentApp.activeSha === null
-              ? normalizeAccessMode(parsed.access.default)
-              : currentApp.accessMode,
-        });
-      }
-
-      imageTag = `dockyard/${app.slug}:${sha.slice(0, 8)}`;
-      logs.push(`Building ${imageTag}...`);
-      const buildLog = await ctx.docker.build({ contextDir: tmpDir, tag: imageTag, sha });
-      logs.push(buildLog);
-    }
-
-    ctx.store.updateDeploy(deployId, { sha });
-
-    const shortSha = sha.slice(0, 8);
-    const appNetwork = `dockyard-app-${app.slug}`;
-    await ctx.docker.ensureNetwork(appNetwork);
-    await ctx.docker.connectNetwork(ctx.caddyContainer, appNetwork).catch(() => {});
-
-    const previewLabel = formatPreviewLabel(app.slug, ref);
-    const containerName =
-      opts.kind === "prod"
-        ? `dockyard-${app.slug}-${shortSha}`
-        : `dockyard-preview-${previewLabel}`;
-
-    const envPlain = ctx.secrets.decryptMap(currentApp.envEnc);
-    envPlain.PORT = String(currentApp.port);
-    envPlain.SOURCE_COMMIT = sha;
-    envPlain.DOCKYARD_COMMIT = sha;
-
-    const dataVolume =
-      opts.kind === "prod" && currentApp.dbMode === "sqlite"
+    const { sha, image, runtime } = await prepare(ctx, app, opts, dir, ref, id);
+    store.updateDeploy(id, { sha, log: "Checking image" });
+    await docker.assertNonRoot(image);
+    if (!preview) checkEnv(app, runtime);
+    if (!preview && old && app.dbMode === "sqlite" && runtime.dbMode !== "sqlite")
+      throw new Error("Cannot detach a live SQLite volume automatically");
+    const net = network(app.slug, preview);
+    await docker.ensureNetwork(net);
+    await docker.connectNetwork(ctx.caddyContainer, net);
+    const env = preview
+      ? Object.fromEntries(runtime.required.map((k) => [k, "preview-placeholder"]))
+      : ctx.secrets.decryptMap(app.envEnc);
+    const volume =
+      !preview && runtime.dbMode === "sqlite"
         ? `${ctx.dataVolumePrefix}_${app.slug}_data`
         : undefined;
-
-    logs.push(`Starting container ${containerName}...`);
-    await ctx.docker.startContainer({
-      name: containerName,
-      image: imageTag,
-      network: appNetwork,
-      memory: currentApp.memory,
-      env: envPlain,
-      dataVolume,
-      restartPolicy: opts.kind === "prod" ? "unless-stopped" : "no",
+    const previous = preview
+      ? store.listActivePreviews().filter((p) => p.slug === app.slug && p.ref === ref)
+      : [];
+    let candidate = {
+      ...app,
+      ...runtime,
+      activeContainer: name,
+      activeSha: sha,
+      status: "running" as const,
+    };
+    if (!preview) {
+      const policy = await syncCloudflareAccessForApp(ctx, candidate);
+      candidate = { ...candidate, cfAccessAppId: policy.cfAccessAppId, audience: policy.audience };
+    }
+    store.stage(id, name, runtime, image);
+    staged = true;
+    if (volume && old && app.dbMode === "sqlite") {
+      paused = true;
+      await docker.power("stop", old);
+      await docker.snapshot(volume);
+      steps.push("Saved stopped SQLite volume before migration");
+    }
+    await docker.startContainer({
+      name,
+      image,
+      network: net,
+      memory: runtime.memory,
+      env: { ...env, PORT: String(runtime.port), SOURCE_COMMIT: sha, DOCKYARD_COMMIT: sha },
+      dataVolume: volume,
+      restartPolicy: "no",
       labels: {
         "dockyard.managed": "true",
         "dockyard.slug": app.slug,
@@ -272,160 +295,227 @@ async function deployAppLocked(
         "dockyard.sha": sha,
       },
     });
-
-    await ctx.docker.waitForHttpHealth(containerName, currentApp.port, currentApp.healthcheck, {
+    await docker.waitForHttpHealth(name, runtime.port, runtime.healthcheck, {
       probeContainer: ctx.caddyContainer,
+      expectedSha: sha,
     });
-    logs.push(`Healthcheck passed (${currentApp.healthcheck}).`);
-
-    const scheme = cfg.mode === "live" ? "https" : "http";
-    const portSuffix = cfg.mode === "live" ? "" : ":8080";
-    const host =
-      opts.kind === "prod"
-        ? `${app.slug}.${cfg.domain}`
-        : formatPreviewHost(app.slug, ref, cfg.domain);
-    const url = `${scheme}://${host}${portSuffix}`;
-
-    const prevContainer = currentApp.activeContainer;
-    if (opts.kind === "prod") {
-      currentApp = ctx.store.upsertApp({
-        ...currentApp,
-        activeSha: sha,
-        activeContainer: containerName,
-        status: "running",
-      });
-      ctx.store.markDeploysStopped(app.slug, "prod", { exceptId: deployId });
-    } else {
-      ctx.store.markDeploysStopped(app.slug, "preview", { ref, exceptId: deployId });
+    steps.push(`Health confirmed for ${sha}`);
+    if (!preview) {
+      if (app.accessMode !== "private") await docker.checkExposure(name, sha);
+      await docker.persist(name);
     }
-
-    ctx.store.updateDeploy(deployId, {
+    const host = preview
+      ? formatPreviewHost(app.slug, ref, cfg.domain)
+      : `${app.slug}.${cfg.domain}`;
+    const url = cfg.mode === "live" ? `https://${host}` : `http://${host}${localSuffix()}`;
+    const live: DeployRecord = {
+      ...record,
       sha,
-      status: "running",
-      containerName,
       url,
-      log: logs.join("\n"),
-      finishedAt: new Date().toISOString(),
-    });
-
-    await syncCaddy(ctx).catch((err) => {
-      logs.push(
-        `Warning: Caddy reload skipped: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    });
-
-    if (opts.kind === "prod") {
-      await syncCloudflareAccessForApp(ctx, currentApp).catch((err) => {
-        logs.push(
-          `Warning: Cloudflare Access sync failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      });
-      if (prevContainer && prevContainer !== containerName) {
-        await ctx.docker.stopAndRemove(prevContainer);
-      }
-    }
-
-    const final = ctx.store.getDeploy(deployId);
-    if (!final) throw new Error("Deploy record missing after update");
-    return final;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    logs.push(`ERROR: ${msg}`);
-    ctx.store.updateDeploy(deployId, {
-      status: "failed",
-      log: logs.join("\n"),
-      finishedAt: new Date().toISOString(),
-    });
-    if (opts.kind === "prod") {
-      const latest = ctx.store.getApp(app.slug);
-      if (latest) {
-        ctx.store.upsertApp({
-          ...latest,
-          status: latest.activeContainer ? "running" : "failed",
+      image,
+      runtime,
+      containerName: name,
+      status: "running",
+      log: steps.join("\n"),
+      finishedAt: now(),
+    };
+    await publish(
+      ctx,
+      preview ? { preview: live, removePreviews: previous.map((p) => p.id) } : { app: candidate },
+      () => {
+        store.retire(app.slug, preview ? previous.map((p) => p.containerName) : [old]);
+        if (!preview) store.upsertApp(candidate);
+        store.markDeploysStopped(app.slug, opts.kind, {
+          ref: preview ? ref : undefined,
+          exceptId: id,
         });
-      }
+        store.updateDeploy(id, live);
+      },
+    );
+    committed = true;
+    await collect(ctx, app.slug).catch(() =>
+      steps.push("Container cleanup pending. HQ will retry."),
+    );
+    live.log = steps.join("\n");
+    store.updateDeploy(id, { log: live.log });
+    return live;
+  } catch (error) {
+    if (committed) throw error;
+    steps.push(error instanceof Error ? error.message : "Release failed");
+    let recovered = true;
+    try {
+      if (staged) await docker.stopAndRemove(name);
+      if (paused && old) await docker.power("start", old);
+    } catch {
+      recovered = false;
+      steps.push("Recovery pending. Check Docker before resuming writes.");
     }
-    throw err;
+    store.updateDeploy(id, {
+      status: recovered ? "failed" : "building",
+      finishedAt: now(),
+      log: steps.join("\n"),
+    });
+    if (!preview && !old) store.upsertApp({ ...app, status: "failed" });
+    throw error;
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
-export async function stopPreview(ctx: DeployContext, slug: string, ref: string): Promise<number> {
+export async function changeAccess(
+  ctx: DeployContext,
+  slug: string,
+  policy: Pick<AppRecord, "accessMode" | "allowlistEmails">,
+) {
   return withAppLock(slug, async () => {
-    const matching = ctx.store.listActivePreviews().filter((p) => p.slug === slug && p.ref === ref);
-    for (const p of matching) {
-      if (p.containerName) {
-        await ctx.docker.stopAndRemove(p.containerName).catch(() => {});
-      }
-      ctx.store.updateDeploy(p.id, { status: "stopped" });
+    const current = ctx.store.getApp(slug);
+    if (!current) throw new Error("Unknown app");
+    if (ctx.store.getConfig().mode === "live" && policy.accessMode !== "private") {
+      if (!current.activeContainer || !current.activeSha)
+        throw new Error("Deploy privately before widening access");
+      await ctx.docker.checkExposure(current.activeContainer, current.activeSha);
+      await ctx.docker.waitForHttpHealth(
+        current.activeContainer,
+        current.port,
+        current.healthcheck,
+        { probeContainer: ctx.caddyContainer, expectedSha: current.activeSha },
+      );
     }
-    if (matching.length > 0) {
-      await syncCaddy(ctx).catch(() => {});
+    const updated = await syncCloudflareAccessForApp(ctx, { ...current, ...policy });
+    try {
+      await publish(ctx, { app: updated }, () => ctx.store.upsertApp(updated));
+    } catch (error) {
+      await syncCloudflareAccessForApp(ctx, { ...current, cfAccessAppId: updated.cfAccessAppId });
+      throw error;
     }
-    return matching.length;
+    return updated;
   });
 }
 
-export async function reapIdlePreviews(
-  ctx: DeployContext,
-  maxAgeMs = 30 * 60 * 1000,
-): Promise<number> {
-  const now = Date.now();
-  let stopped = 0;
-  for (const preview of ctx.store.listActivePreviews()) {
-    const ts = Date.parse(preview.finishedAt ?? preview.createdAt);
-    if (Number.isNaN(ts) || now - ts < maxAgeMs) continue;
-    if (preview.containerName) {
-      await ctx.docker.stopAndRemove(preview.containerName).catch(() => {});
+export function stopPreview(ctx: DeployContext, slug: string, ref: string, expiredBefore?: number) {
+  return withAppLock(slug, async () => {
+    const rows = ctx.store
+      .listActivePreviews()
+      .filter(
+        (d) =>
+          d.slug === slug &&
+          d.ref === ref &&
+          (expiredBefore === undefined ||
+            Date.parse(d.touchedAt ?? d.finishedAt ?? d.createdAt) < expiredBefore),
+      );
+    if (!rows.length) return 0;
+    await publish(ctx, { removePreviews: rows.map((d) => d.id) }, () => {
+      ctx.store.retire(
+        slug,
+        rows.map((d) => d.containerName),
+      );
+      for (const d of rows) ctx.store.updateDeploy(d.id, { status: "stopped" });
+    });
+    await collect(ctx, slug);
+    return rows.length;
+  });
+}
+
+export async function reapIdlePreviews(ctx: DeployContext, maxAgeMs = 1800000) {
+  let n = 0;
+  const cutoff = Date.now() - maxAgeMs;
+  for (const d of ctx.store.listActivePreviews())
+    n += await stopPreview(ctx, d.slug, d.ref, cutoff);
+  return n;
+}
+
+export function deleteApp(ctx: DeployContext, slug: string) {
+  return withAppLock(slug, async () => {
+    const app = ctx.store.getApp(slug);
+    if (!app) return;
+    const previews = ctx.store.listActivePreviews().filter((d) => d.slug === slug);
+    await deleteCloudflareAccessForApp(ctx, app);
+    await publish(ctx, { removeSlug: slug }, () => {
+      ctx.store.retire(slug, [app.activeContainer, ...previews.map((p) => p.containerName)]);
+      ctx.store.deleteApp(slug);
+    });
+    await collect(ctx, slug);
+    for (const net of [network(slug), network(slug, true)]) {
+      await ctx.docker.disconnectNetwork(ctx.caddyContainer, net);
+      await ctx.docker.removeNetwork(net);
     }
-    ctx.store.updateDeploy(preview.id, { status: "stopped" });
-    stopped++;
-  }
-  if (stopped > 0) {
-    await syncCaddy(ctx).catch(() => {});
-  }
-  return stopped;
+  });
 }
 
-async function runGit(args: string[], cwd?: string): Promise<{ stdout: string; stderr: string }> {
-  const proc = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  if (exitCode !== 0) {
-    throw new Error(`git ${args[0]} failed: ${stderr.trim() || stdout.trim()}`);
+export async function reconcileRoutes(ctx: DeployContext) {
+  const nets = new Set<string>();
+  for (const a of ctx.store.listApps()) if (a.activeContainer) nets.add(network(a.slug));
+  for (const p of ctx.store.listActivePreviews()) nets.add(network(p.slug, Boolean(p.runtime)));
+  for (const net of nets) {
+    await ctx.docker.ensureNetwork(net);
+    await ctx.docker.connectNetwork(ctx.caddyContainer, net);
   }
-  return { stdout, stderr };
+  await syncCaddy(ctx);
+  return nets.size;
 }
 
-export async function cloneRepo(
-  repo: string,
-  ref: string,
-  destDir: string,
-  token: string,
-): Promise<{ sha: string; cloneLog: string }> {
-  const authArgs = token
-    ? [
-        "-c",
-        `http.extraHeader=Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`,
-      ]
-    : [];
-  const url = `https://github.com/${repo}.git`;
-
-  if (/^[0-9a-f]{40}$/i.test(ref)) {
-    // Raw commit SHA cannot be passed to `git clone --branch`.
-    await runGit(["init", "-q"], destDir);
-    await runGit(["remote", "add", "origin", url], destDir);
-    await runGit([...authArgs, "fetch", "--depth", "1", "origin", ref], destDir);
-    await runGit(["checkout", "-q", "FETCH_HEAD"], destDir);
-  } else {
-    await runGit([...authArgs, "clone", "--depth", "1", "--branch", ref, url, destDir]);
+export async function reconcileOnStartup(
+  ctx: DeployContext,
+  opts?: { caddyRetries?: number; retryDelayMs?: number },
+) {
+  const { store, docker } = ctx;
+  for (const d of store.unfinished()) {
+    if (!d.containerName) continue;
+    await docker.stopAndRemove(d.containerName);
+    const a = store.getApp(d.slug);
+    if (
+      d.kind === "prod" &&
+      a?.dbMode === "sqlite" &&
+      a.activeContainer &&
+      !(await docker.isContainerRunning(a.activeContainer))
+    )
+      await docker.power("start", a.activeContainer);
   }
-
-  const { stdout } = await runGit(["-C", destDir, "rev-parse", "HEAD"]);
-  const sha = stdout.trim() || "unknown";
-  return { sha, cloneLog: `Cloned ${repo}@${ref} (${sha.slice(0, 8)})` };
+  const interrupted = store.failInterruptedRuns();
+  await retryCleanup(ctx);
+  const cfg = store.getConfig();
+  for (const p of store.listActivePreviews()) {
+    if (!p.runtime || !p.containerName || !(await docker.isContainerRunning(p.containerName))) {
+      if (p.containerName) await docker.stopAndRemove(p.containerName);
+      store.updateDeploy(p.id, { status: "stopped" });
+    }
+  }
+  if (cfg.mode === "live" && cfg.cfAccountId && cfg.cfZoneId && cfg.cfTokenEnc) {
+    for (const app of store.listApps()) {
+      if (app.activeContainer && !app.audience)
+        store.upsertApp(await syncCloudflareAccessForApp(ctx, app));
+    }
+    if (!cfg.webhookPolicyReady) {
+      await ctx.cloudflare.syncAccessApp(
+        {
+          token: ctx.secrets.decrypt(cfg.cfTokenEnc),
+          accountId: cfg.cfAccountId,
+          zoneId: cfg.cfZoneId,
+          domain: cfg.domain,
+        },
+        {
+          hostname: `hq.${cfg.domain}/api/webhooks/github`,
+          name: "Dockyard GitHub webhook",
+          mode: "public",
+          ownerEmail: cfg.ownerEmail,
+          allowlistEmails: [],
+          existingAppId: null,
+        },
+      );
+      store.saveConfig({ webhookPolicyReady: true });
+    }
+  }
+  if (cfg.mode === "live" && cfg.cfTunnelTokenEnc) {
+    await docker.ensureCloudflared(ctx.secrets.decrypt(cfg.cfTunnelTokenEnc), ctx.controlNetwork);
+  }
+  let networksConnected = 0;
+  for (let i = 0; i < (opts?.caddyRetries ?? 10); i++) {
+    try {
+      networksConnected = await reconcileRoutes(ctx);
+      return { networksConnected, interrupted, caddySynced: true };
+    } catch {
+      await Bun.sleep(opts?.retryDelayMs ?? 1000);
+    }
+  }
+  return { networksConnected, interrupted, caddySynced: false };
 }

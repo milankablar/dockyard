@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import { Hono } from "hono";
@@ -20,7 +21,10 @@ const MIME_BY_EXT: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
 };
 
-const items: Item[] = [];
+const db = new Database(process.env.DOCKYARD_DATABASE_PATH ?? ":memory:", { create: true });
+db.exec(
+  "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY,title TEXT NOT NULL,createdAt TEXT NOT NULL)",
+);
 const commitSha = process.env.DOCKYARD_COMMIT ?? process.env.SOURCE_COMMIT ?? "dev";
 const staticDir = resolve(process.env.DOCKYARD_STATIC_DIR ?? join(process.cwd(), "dist"));
 
@@ -42,12 +46,13 @@ app.get("/healthz", (c) => {
 });
 
 app.get("/api/me", (c) => {
-  const email = c.req.header("x-dockyard-user-email") ?? "local@localhost";
-  const role = c.req.header("x-dockyard-user-role") ?? "owner";
+  const email = c.req.header("x-dockyard-user-email") ?? "anonymous";
+  const role = c.req.header("x-dockyard-user-role") ?? "member";
   return c.json({ email, role }, 200);
 });
 
 app.get("/api/items", (c) => {
+  const items = db.query<Item, []>("SELECT * FROM items ORDER BY rowid DESC LIMIT 100").all();
   return c.json({ items }, 200);
 });
 
@@ -62,7 +67,11 @@ app.post("/api/items", async (c) => {
     title,
     createdAt: new Date().toISOString(),
   };
-  items.unshift(entry);
+  db.query("INSERT INTO items (id,title,createdAt) VALUES (?,?,?)").run(
+    entry.id,
+    entry.title,
+    entry.createdAt,
+  );
   return c.json({ ok: true, item: entry }, 201);
 });
 

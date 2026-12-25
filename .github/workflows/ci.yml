@@ -43,3 +43,12 @@ jobs:
 
       - name: Build server, web UI & standalone CLI
         run: bun run build && bun run build:cli && ./dist/dockyard --version
+
+      - name: Install Chromium
+        run: bunx playwright install --with-deps chromium
+
+      - name: Exercise HQ and both compiled starters
+        run: bun run test:e2e && bun run test:starters
+
+      - name: Exercise releases and recovery on disposable Compose resources
+        run: bun run test:starter-images && bun run test:compose

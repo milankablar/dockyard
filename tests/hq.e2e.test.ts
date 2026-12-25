@@ -23,6 +23,8 @@ beforeAll(() => {
   store = new Store(path.join(tmpDir, "dockyard.db"));
   const secrets = new SecretBox(path.join(tmpDir, "keys"));
 
+  const proxy = new CaddyClient();
+  proxy.apply = async () => {};
   const app = createServer({
     store,
     secrets,
@@ -31,7 +33,7 @@ beforeAll(() => {
       stdout: "app listening on :3000",
       stderr: "",
     })),
-    caddy: new CaddyClient("/nonexistent.sock"),
+    caddy: proxy,
     cloudflare: new CloudflareClient(),
     github: new GitHubClient(),
     webDistDir: path.resolve("dist/web"),
@@ -84,6 +86,12 @@ describe("Dockyard HQ dual-viewport E2E", () => {
       await page.getByRole("button", { name: "Enter Local HQ" }).click();
       await page.getByText("Factory Board").waitFor();
 
+      await page.getByRole("button", { name: "Done" }).click();
+      expect(
+        await page.evaluate(
+          () => document.doctype?.name === "html" && document.styleSheets.length > 0,
+        ),
+      ).toBe(true);
       // Add an app via modal
       await page.getByRole("button", { name: "+ Add App" }).click();
       await page.getByPlaceholder("owner/my-app").fill("milankablar/my-game");
@@ -101,6 +109,7 @@ describe("Dockyard HQ dual-viewport E2E", () => {
       await page.getByRole("button", { name: "Allow-list" }).click();
       await page.getByPlaceholder("friend@example.com").fill("alice@example.com");
       await page.getByRole("button", { name: "Add", exact: true }).click();
+      page.once("dialog", (dialog) => dialog.accept());
       await page.getByRole("button", { name: "Save Access Policy" }).click();
       await page.getByText("Access updated to Allow-list").waitFor();
       await page.screenshot({
@@ -120,10 +129,18 @@ describe("Dockyard HQ dual-viewport E2E", () => {
       mob.on("console", (msg) => {
         if (msg.type() === "error") errors.push(`mobile console: ${msg.text()}`);
       });
+      mob.on("response", (res) => {
+        if (res.status() >= 400) errors.push(`mobile HTTP ${res.status()} ${res.url()}`);
+      });
       mob.on("pageerror", (err) => errors.push(`mobile pageerror: ${err.message}`));
 
       await mob.goto(baseUrl, { waitUntil: "networkidle" });
       await mob.getByText("Factory Board").waitFor();
+      expect(
+        await mob.evaluate(
+          () => document.doctype?.name === "html" && document.styleSheets.length > 0,
+        ),
+      ).toBe(true);
       await mob.screenshot({ path: path.join(ARTIFACT_DIR, "mobile-board.png"), fullPage: true });
       const mobOverflowBoard = await mob.evaluate(
         () => document.documentElement.scrollWidth <= window.innerWidth,
@@ -149,6 +166,12 @@ describe("Dockyard HQ dual-viewport E2E", () => {
       );
       expect(mobOverflowSettings).toBe(true);
 
+      await mob.getByRole("button", { name: "Apps", exact: true }).click();
+      await mob.getByRole("button", { name: "Manage" }).click();
+      await mob.getByRole("button", { name: "Access", exact: true }).click();
+      mob.once("dialog", (d) => d.accept());
+      await mob.getByRole("button", { name: "Delete App" }).click();
+      await mob.getByText("No apps in your factory yet").waitFor();
       expect(errors).toEqual([]);
       await mobCtx.close();
     } finally {
@@ -168,6 +191,9 @@ describe("Dockyard HQ dual-viewport E2E", () => {
     cf.resolveZone = async () => ({ accountId: "acc-1", zoneId: "zone-1" });
     cf.getTeamDomain = async () => "team.cloudflareaccess.com";
     cf.ensureTunnel = async () => ({ tunnelId: "tun-1", tunnelToken: "tun-tok-1" });
+    cf.waitForTunnel = async () => {};
+    const proxy = new CaddyClient();
+    proxy.apply = async () => {};
     const syncedHostnames: string[] = [];
     cf.syncAccessApp = async (_ctx, opts) => {
       syncedHostnames.push(opts.hostname);
@@ -178,7 +204,7 @@ describe("Dockyard HQ dual-viewport E2E", () => {
       store: liveStore,
       secrets: liveSecrets,
       docker: new DockerClient(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
-      caddy: new CaddyClient("/nonexistent.sock"),
+      caddy: proxy,
       cloudflare: cf,
       github: gh,
       webDistDir: path.resolve("dist/web"),
@@ -212,11 +238,16 @@ describe("Dockyard HQ dual-viewport E2E", () => {
       await page.getByText("https://hq.example.dev/api/webhooks/github").waitFor();
       await page.screenshot({
         path: path.join(ARTIFACT_DIR, "desktop-live-handoff.png"),
+        mask: [page.locator("text=/dy_[0-9a-f]{20}|whsec_[0-9a-f]{20}/")],
         fullPage: true,
       });
 
       // Verify both HQ and wildcard *.example.dev Access Apps were provisioned.
-      expect(syncedHostnames).toEqual(["hq.example.dev", "*.example.dev"]);
+      expect(syncedHostnames).toEqual([
+        "hq.example.dev",
+        "*.example.dev",
+        "hq.example.dev/api/webhooks/github",
+      ]);
 
       // Reloading localhost now fails closed into the Auth Required screen (NOT Setup wizard).
       await page.reload({ waitUntil: "networkidle" });

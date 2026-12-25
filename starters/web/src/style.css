@@ -51,6 +51,7 @@ p {
 }
 
 button {
+  min-height: 44px;
   appearance: none;
   border: 1px solid #38bdf8;
   background: #0284c7;

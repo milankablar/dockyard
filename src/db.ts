@@ -24,6 +24,7 @@ interface AppRow {
   active_sha: string | null;
   active_container: string | null;
   status: string;
+  audience: string | null;
   cf_access_app_id: string | null;
   env_json: string;
   created_at: string;
@@ -31,6 +32,9 @@ interface AppRow {
 }
 
 interface DeployRow {
+  runtime_json: string | null;
+  image: string | null;
+  touched_at: string | null;
   id: string;
   slug: string;
   kind: string;
@@ -74,10 +78,26 @@ export class Store {
     this.sqlite = new Database(dbPath, { create: true });
     this.sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
     this.migrate();
+    for (const [table, column] of [
+      ["apps", "audience"],
+      ["deploys", "runtime_json"],
+      ["deploys", "image"],
+      ["deploys", "touched_at"],
+    ] as const) {
+      const exists = this.sqlite
+        .query("SELECT 1 FROM pragma_table_info(?) WHERE name=?")
+        .get(table, column);
+      if (!exists) this.sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+    }
+    this.sqlite.exec("CREATE INDEX IF NOT EXISTS deploy_history ON deploys(slug,created_at DESC)");
   }
 
   private migrate(): void {
     this.sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS retired_containers (
+        name TEXT PRIMARY KEY,
+        slug TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -164,8 +184,8 @@ export class Store {
         `INSERT INTO apps (
           slug, repo, branch, port, healthcheck, db_mode, memory, access_mode,
           allowlist_json, feedback_enabled, active_sha, active_container, status,
-          cf_access_app_id, env_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          cf_access_app_id, audience, env_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO UPDATE SET
           repo = excluded.repo,
           branch = excluded.branch,
@@ -179,7 +199,7 @@ export class Store {
           active_sha = excluded.active_sha,
           active_container = excluded.active_container,
           status = excluded.status,
-          cf_access_app_id = excluded.cf_access_app_id,
+          cf_access_app_id = excluded.cf_access_app_id, audience=excluded.audience,
           env_json = excluded.env_json,
           updated_at = excluded.updated_at`,
       )
@@ -198,6 +218,7 @@ export class Store {
         app.activeContainer,
         app.status,
         app.cfAccessAppId,
+        app.audience ?? null,
         JSON.stringify(app.envEnc),
         createdAt,
         now,
@@ -205,6 +226,42 @@ export class Store {
     const saved = this.getApp(app.slug);
     if (!saved) throw new Error(`Failed to persist app ${app.slug}`);
     return saved;
+  }
+
+  retire(slug: string, names: (string | null)[]) {
+    for (const name of names)
+      if (name)
+        this.sqlite
+          .query("INSERT OR IGNORE INTO retired_containers (slug,name) VALUES (?,?)")
+          .run(slug, name);
+  }
+
+  retired() {
+    return this.sqlite
+      .query<{ slug: string; name: string }, []>("SELECT slug,name FROM retired_containers")
+      .all();
+  }
+
+  forget(name: string) {
+    this.sqlite.query("DELETE FROM retired_containers WHERE name=?").run(name);
+  }
+
+  releaseBySha(slug: string, sha: string) {
+    const row = this.sqlite
+      .query<DeployRow, [string, string]>(
+        "SELECT * FROM deploys WHERE slug=? AND kind='prod' AND status='stopped' AND sha=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+      )
+      .get(slug, sha);
+    return row ? mapDeploy(row) : null;
+  }
+
+  previousRelease(slug: string, sha: string | null) {
+    const row = this.sqlite
+      .query<DeployRow, [string, string]>(
+        "SELECT * FROM deploys WHERE slug=? AND kind='prod' AND status='stopped' AND sha!='head' AND sha!=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+      )
+      .get(slug, sha ?? "");
+    return row ? mapDeploy(row) : null;
   }
 
   deleteApp(slug: string): void {
@@ -253,6 +310,25 @@ export class Store {
         patch.finishedAt !== undefined ? patch.finishedAt : cur.finishedAt,
         id,
       );
+  }
+
+  stage(id: string, container: string, runtime: DeployRecord["runtime"], image: string) {
+    this.sqlite
+      .query("UPDATE deploys SET container_name=?,runtime_json=?,image=? WHERE id=?")
+      .run(container, JSON.stringify(runtime), image, id);
+  }
+
+  touchPreview(id: string) {
+    this.sqlite
+      .query("UPDATE deploys SET touched_at=? WHERE id=? AND status='running'")
+      .run(new Date().toISOString(), id);
+  }
+
+  unfinished() {
+    return this.sqlite
+      .query<DeployRow, []>("SELECT * FROM deploys WHERE status='building'")
+      .all()
+      .map(mapDeploy);
   }
 
   markDeploysStopped(
@@ -305,7 +381,7 @@ export class Store {
   listDeploys(slug: string, limit = 20): DeployRecord[] {
     return this.sqlite
       .query<DeployRow, [string, number]>(
-        "SELECT * FROM deploys WHERE slug = ? ORDER BY created_at DESC LIMIT ?",
+        "SELECT * FROM deploys WHERE slug = ? ORDER BY created_at DESC,rowid DESC LIMIT ?",
       )
       .all(slug, limit)
       .map(mapDeploy);
@@ -365,7 +441,7 @@ export class Store {
   listScans(slug: string, limit = 10): ScanRecord[] {
     return this.sqlite
       .query<ScanRow, [string, number]>(
-        "SELECT * FROM scans WHERE slug = ? ORDER BY created_at DESC LIMIT ?",
+        "SELECT * FROM scans WHERE slug = ? ORDER BY created_at DESC,rowid DESC LIMIT ?",
       )
       .all(slug, limit)
       .map(mapScan);
@@ -392,6 +468,7 @@ function mapApp(r: AppRow): AppRecord {
     activeContainer: r.active_container,
     status: r.status as AppRecord["status"],
     cfAccessAppId: r.cf_access_app_id,
+    audience: r.audience ?? undefined,
     envEnc: JSON.parse(r.env_json) as Record<string, string>,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -402,6 +479,9 @@ function mapDeploy(r: DeployRow): DeployRecord {
   return {
     id: r.id,
     slug: r.slug,
+    runtime: r.runtime_json ? JSON.parse(r.runtime_json) : undefined,
+    image: r.image ?? undefined,
+    touchedAt: r.touched_at ?? undefined,
     kind: r.kind === "preview" ? "preview" : "prod",
     ref: r.ref,
     sha: r.sha,

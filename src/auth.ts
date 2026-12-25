@@ -1,5 +1,6 @@
 import type { MiddlewareHandler } from "hono";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { formatPreviewHost } from "./caddy.ts";
 import type { Store } from "./db.ts";
 import { hashToken, timingSafeEqualHex } from "./secrets.ts";
 
@@ -18,12 +19,13 @@ function getJwks(teamDomain: string) {
 export async function verifyCfAccessJwt(
   token: string,
   teamDomain: string,
-  aud?: string,
+  aud: string,
 ): Promise<{ email: string } | null> {
   try {
     const { payload } = await jwtVerify(token, getJwks(teamDomain), {
       issuer: `https://${teamDomain}`,
-      ...(aud ? { audience: aud } : {}),
+      audience: aud,
+      requiredClaims: ["exp", "email"],
     });
     const email = typeof payload.email === "string" ? payload.email.toLowerCase() : "";
     return email ? { email } : null;
@@ -42,7 +44,20 @@ export function requireAuth(store: Store): MiddlewareHandler {
   return async (c, next) => {
     const cfg = store.getConfig();
 
-    // Unconfigured setup flow or explicit local *.localhost mode.
+    const host = (c.req.header("host") ?? new URL(c.req.url).host).split(":")[0];
+    const origin = c.req.header("origin");
+    if (origin && !["GET", "HEAD"].includes(c.req.method)) {
+      const expected =
+        (cfg.mode === "live" ? "https://" : "http://") +
+        (c.req.header("host") ?? new URL(c.req.url).host);
+      if (origin !== expected) return c.json({ error: "Invalid origin" }, 403);
+    }
+    if (c.req.path === "/api/setup" && cfg.mode !== "unconfigured")
+      return c.json({ error: "Already configured" }, 409);
+    if (cfg.mode === "unconfigured" && !["/api/setup", "/api/status"].includes(c.req.path))
+      return c.json({ error: "Setup required" }, 403);
+    if (cfg.mode !== "live" && !["localhost", "127.0.0.1", "hq.localhost"].includes(host ?? ""))
+      return c.json({ error: "Local HQ only" }, 403);
     if (cfg.mode === "unconfigured" || cfg.mode === "local") {
       c.set("actorEmail", cfg.ownerEmail || "local@localhost");
       return next();
@@ -85,8 +100,53 @@ function parseCookie(header: string, name: string): string | null {
     const idx = part.indexOf("=");
     if (idx === -1) continue;
     if (part.slice(0, idx).trim() === name) {
-      return decodeURIComponent(part.slice(idx + 1).trim());
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return null;
+      }
     }
   }
   return null;
+}
+
+export async function appIdentity(store: Store, slug: string, host: string, jwt: string | null) {
+  const app = store.getApp(slug);
+  const cfg = store.getConfig();
+  if (!app || cfg.mode === "unconfigured") return null;
+  const preview =
+    host === `${slug}.${cfg.domain}`
+      ? undefined
+      : store
+          .listActivePreviews()
+          .find((p) => p.slug === slug && formatPreviewHost(slug, p.ref, cfg.domain) === host);
+  if (!preview && host !== `${slug}.${cfg.domain}`) return null;
+  const isPublic = !preview && app.accessMode === "public";
+  let email = "";
+  if (!isPublic) {
+    if (cfg.mode === "local") email = cfg.ownerEmail;
+    else {
+      const aud = preview ? cfg.cfWildcardAccessAud : app.audience;
+      if (!aud || !jwt || !cfg.cfTeamDomain) return null;
+      const verified = await verifyCfAccessJwt(jwt, cfg.cfTeamDomain, aud);
+      if (!verified) return null;
+      email = verified.email;
+    }
+  }
+  const owner = Boolean(email && email.toLowerCase() === cfg.ownerEmail.toLowerCase());
+  if (
+    !isPublic &&
+    !owner &&
+    (preview ||
+      app.accessMode !== "allowlist" ||
+      !app.allowlistEmails.some((e) => e.toLowerCase() === email))
+  )
+    return null;
+  if (preview && Date.now() - Date.parse(preview.touchedAt ?? preview.createdAt) > 30000)
+    store.touchPreview(preview.id);
+  return {
+    email,
+    role: owner ? "owner" : "member",
+    feedback: preview?.runtime?.feedbackEnabled ?? app.feedbackEnabled,
+  };
 }
