@@ -53,13 +53,23 @@ export const FEEDBACK_WIDGET_JS = `(() => {
             title,
             body,
             mode,
-            pageUrl: window.location.href,
+            pageUrl: window.location.origin + window.location.pathname,
             viewport: window.innerWidth + "x" + window.innerHeight,
           }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Failed");
-        status.innerHTML = 'Created <a href="' + data.url + '" target="_blank" style="color:#34d399">Issue #' + data.number + '</a>';
+        status.textContent = "Created issue #" + data.number;
+        const url = new URL(data.url);
+        if (url.origin === "https://github.com") {
+          const link = document.createElement("a");
+          link.href = url.href;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = " View issue";
+          link.style.color = "#34d399";
+          status.append(link);
+        }
         form.reset();
       } catch (err) {
         status.textContent = "Error: " + (err && err.message ? err.message : "failed");

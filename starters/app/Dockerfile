@@ -23,4 +23,5 @@ COPY --from=builder --chown=bun:bun /src/dist /app/public
 USER bun
 EXPOSE 3000
 
+HEALTHCHECK CMD bun -e "if (!(await fetch('http://127.0.0.1:3000/healthz')).ok) process.exit(1)"
 CMD ["bun", "run", "/app/server/index.js"]

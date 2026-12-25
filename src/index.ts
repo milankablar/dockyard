@@ -2,14 +2,14 @@ import path from "node:path";
 import { CaddyClient } from "./caddy.ts";
 import { CloudflareClient } from "./cloudflare.ts";
 import { Store } from "./db.ts";
-import { reapIdlePreviews, reconcileOnStartup } from "./deploy.ts";
+import { reapIdlePreviews, reconcileOnStartup, reconcileRoutes, retryCleanup } from "./deploy.ts";
 import { DockerClient } from "./docker.ts";
 import { GitHubClient } from "./github.ts";
 import { SecretBox } from "./secrets.ts";
 import { createServer } from "./server.ts";
 
 const port = Number(process.env.PORT ?? "3000");
-const hostname = process.env.DOCKYARD_HOST ?? "0.0.0.0";
+const hostname = process.env.DOCKYARD_HOST ?? "127.0.0.1";
 const dataDir = process.env.DOCKYARD_DATA_DIR ?? path.resolve("data");
 const keysDir = process.env.DOCKYARD_KEYS_DIR ?? path.resolve("keys");
 const webDistDir = process.env.DOCKYARD_WEB_DIR ?? path.resolve("dist/web");
@@ -26,7 +26,9 @@ const dockyardUpstream = process.env.DOCKYARD_UPSTREAM ?? "dockyard:3000";
 const controlNetwork = process.env.DOCKYARD_CONTROL_NETWORK ?? "dockyard_control";
 const dataVolumePrefix = process.env.DOCKYARD_VOLUME_PREFIX ?? "dockyard";
 
+const requireProxy = Boolean(process.env.DOCKYARD_CADDY_ADMIN_SOCKET);
 const server = createServer({
+  requireProxy,
   store,
   secrets,
   docker,
@@ -42,6 +44,7 @@ const server = createServer({
 });
 
 const deployCtx = {
+  requireProxy,
   store,
   secrets,
   docker,
@@ -53,24 +56,29 @@ const deployCtx = {
   dataVolumePrefix,
 };
 
-// Reconcile routes, Docker app networks, interrupted runs, and cloudflared after restarts/reboots.
-void reconcileOnStartup(deployCtx)
-  .then((res) => {
-    console.log(
-      `Startup reconciliation complete (networks=${res.networksConnected}, caddySynced=${res.caddySynced}, interruptedDeploys=${res.interrupted.deploys})`,
-    );
-  })
-  .catch((err) => {
-    console.error("Startup reconciliation warning:", err instanceof Error ? err.message : err);
-  });
-
-// Auto-sleep idle preview containers every 5 minutes (30m idle TTL).
-setInterval(
-  () => {
-    void reapIdlePreviews(deployCtx).catch(() => {});
-  },
-  5 * 60 * 1000,
-);
-
-Bun.serve({ port, hostname, fetch: server.fetch });
+if (requireProxy) {
+  const state = await reconcileOnStartup(deployCtx);
+  if (!state.caddySynced) throw new Error("Unable to restore Caddy routes");
+  let busy = false;
+  setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      await reconcileRoutes(deployCtx);
+      await reapIdlePreviews(deployCtx);
+      await retryCleanup(deployCtx);
+    } catch {
+      console.warn("Reconciliation failed. Retrying in 30s.");
+    } finally {
+      busy = false;
+    }
+  }, 30000);
+}
+Bun.serve({
+  port,
+  hostname,
+  fetch: server.fetch,
+  idleTimeout: 60,
+  maxRequestBodySize: 2 * 1024 * 1024,
+});
 console.log(`Dockyard v2 listening on http://${hostname}:${port}`);

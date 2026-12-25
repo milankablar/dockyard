@@ -23,7 +23,7 @@ export const SlugSchema = z
   .min(2)
   .max(40)
   .regex(/^[a-z0-9][a-z0-9-]*[a-z0-9]$/, "Lowercase alphanumeric and hyphens only")
-  .refine((v) => !RESERVED_SLUGS.has(v), "Slug is reserved by Dockyard");
+  .refine((v) => !RESERVED_SLUGS.has(v) && !v.includes("--"), "Slug is reserved by Dockyard");
 
 export const AccessModeSchema = z.enum(["private", "allowlist", "public"]);
 export type AccessMode = z.infer<typeof AccessModeSchema>;
@@ -34,18 +34,25 @@ export const AppYamlSchema = z.object({
   runtime: z
     .object({
       port: z.number().int().min(1).max(65535).default(3000),
-      healthcheck: z.string().startsWith("/").default("/healthz"),
+      healthcheck: z
+        .string()
+        .regex(/^\/[a-zA-Z0-9_./-]*$/)
+        .default("/healthz"),
       db: z.enum(["none", "sqlite"]).default("none"),
       memory: z
         .string()
         .regex(/^\d+(m|g)$/i)
+        .refine((v) => {
+          const mb = Number(v.slice(0, -1)) * (/g$/i.test(v) ? 1024 : 1);
+          return mb >= 64 && mb <= 8192;
+        }, "Memory must be 64m to 8g")
         .default("512m"),
     })
     .default({ port: 3000, healthcheck: "/healthz", db: "none", memory: "512m" }),
   env: z
     .object({
-      required: z.array(z.string().min(1)).default([]),
-      optional: z.array(z.string().min(1)).default([]),
+      required: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).default([]),
+      optional: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).default([]),
     })
     .default({ required: [], optional: [] }),
   access: z
@@ -75,6 +82,7 @@ export interface SystemConfig {
   cfTeamDomain?: string;
   cfHqAccessAppId?: string;
   cfHqAud?: string;
+  webhookPolicyReady?: boolean;
   cfWildcardAccessAppId?: string;
   cfWildcardAccessAud?: string;
   pentestBaseUrl?: string;
@@ -98,13 +106,21 @@ export interface AppRecord {
   activeSha: string | null;
   activeContainer: string | null;
   status: "idle" | "building" | "running" | "failed";
+  audience?: string;
   cfAccessAppId: string | null;
   envEnc: Record<string, string>;
   createdAt: string;
   updatedAt: string;
 }
 
+export type Runtime = Pick<
+  AppRecord,
+  "port" | "healthcheck" | "dbMode" | "memory" | "feedbackEnabled"
+> & { required: string[] };
 export interface DeployRecord {
+  runtime?: Runtime;
+  image?: string;
+  touchedAt?: string;
   id: string;
   slug: string;
   kind: "prod" | "preview";

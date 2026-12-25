@@ -10,7 +10,7 @@ permissions:
 jobs:
   auto-merge:
     name: Enable Squash Auto-Merge
-    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'auto-merge')
     runs-on: ubuntu-latest
     steps:
       - name: Enable GitHub squash auto-merge
@@ -19,5 +19,4 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
-          gh pr merge "${PR_NUMBER}" --repo "${REPO}" --auto --squash \
-            || echo "Auto-merge not enabled on repository or already queued; skipping."
+          gh pr merge "${PR_NUMBER}" --repo "${REPO}" --auto --squash --match-head-commit "${{ github.event.pull_request.head.sha }}"

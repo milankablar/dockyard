@@ -1,4 +1,4 @@
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import type { AccessMode } from "../src/types.ts";
 import {
   ApiError,
@@ -74,15 +74,20 @@ export function App() {
     [notify],
   );
 
+  const selection = useRef(0);
   const openApp = useCallback(
     async (slug: string, tab: AppTab = "overview") => {
+      const request = ++selection.current;
+      setDetail((current) => (current?.app.slug === slug ? current : null));
       setSelectedSlug(slug);
       setAppTab(tab);
       setView("app");
       try {
         const d = await api.appDetail(slug);
-        setDetail(d);
+        if (request === selection.current) setDetail(d);
       } catch (err) {
+        if (request !== selection.current) return;
+        setView("board");
         notify("err", err instanceof Error ? err.message : "Failed to load app");
       }
     },
@@ -130,7 +135,21 @@ export function App() {
     );
   }
 
-  if (!status || status.mode === "unconfigured") {
+  if (!status)
+    return (
+      <main className="mx-auto max-w-lg p-8">
+        <h1 className="font-semibold text-xl">HQ is unavailable</h1>
+        <p className="mt-2 text-zinc-400">{toast?.text}</p>
+        <button
+          type="button"
+          className="mt-5 min-h-11 px-5 rounded-lg bg-emerald-500 text-black"
+          onClick={() => void refreshBoard(true)}
+        >
+          Retry
+        </button>
+      </main>
+    );
+  if (status.mode === "unconfigured") {
     return (
       <SetupView
         onComplete={(res) => {
@@ -152,7 +171,7 @@ export function App() {
   }
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100 pb-24 md:pb-10">
+    <div className="h-dvh flex flex-col md:block md:h-auto md:min-h-screen bg-zinc-950 text-zinc-100 md:pb-10">
       {/* Top Bar */}
       <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur">
         <div className="mx-auto max-w-6xl px-4 h-14 flex items-center justify-between gap-3">
@@ -215,7 +234,7 @@ export function App() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl px-4 py-6 space-y-5">
+      <main className="mx-auto w-full flex-1 overflow-y-auto md:overflow-visible max-w-6xl px-4 py-6 space-y-5">
         {toast && (
           <div
             role="status"
@@ -250,7 +269,7 @@ export function App() {
                 Done
               </button>
             </div>
-            <div className="font-mono text-xs bg-zinc-950/80 border border-zinc-800 rounded-lg p-3 overflow-x-auto space-y-1">
+            <div className="break-all font-mono text-xs bg-zinc-950/80 border border-zinc-800 rounded-lg p-3 overflow-x-auto space-y-1">
               <div>API Token: {setupCreds.apiToken}</div>
               <div>Webhook Secret: {setupCreds.webhookSecret}</div>
             </div>
@@ -280,8 +299,14 @@ export function App() {
           />
         )}
 
-        {view === "app" && selectedSlug && detail && (
+        {view === "app" && !detail && (
+          <p role="status" className="text-zinc-400">
+            Loading release history…
+          </p>
+        )}
+        {view === "app" && selectedSlug && detail?.app.slug === selectedSlug && (
           <AppDetailView
+            key={selectedSlug}
             detail={detail}
             tab={appTab}
             onTabChange={setAppTab}
@@ -289,7 +314,15 @@ export function App() {
               setView("board");
               void refreshBoard(true);
             }}
-            onRefresh={() => void openApp(selectedSlug, appTab)}
+            onRefresh={() => {
+              const id = selection.current;
+              void api
+                .appDetail(selectedSlug)
+                .then((d) => {
+                  if (id === selection.current) setDetail(d);
+                })
+                .catch(() => notify("err", "Could not refresh app"));
+            }}
             notify={notify}
           />
         )}
@@ -305,7 +338,7 @@ export function App() {
       </main>
 
       {/* Mobile Bottom Navigation */}
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-zinc-800 bg-zinc-950/95 backdrop-blur flex">
+      <nav className="md:hidden shrink-0 z-30 border-t border-zinc-800 bg-zinc-950/95 backdrop-blur flex">
         <button
           type="button"
           onClick={() => setView("board")}
@@ -719,6 +752,7 @@ function AppDetailView(props: {
   const [emailInput, setEmailInput] = useState("");
   const [envKey, setEnvKey] = useState("");
   const [envVal, setEnvVal] = useState("");
+  const [branch, setBranch] = useState(app.branch);
   const [issueTitle, setIssueTitle] = useState("");
   const [issueBody, setIssueBody] = useState("");
   const [issueLabel, setIssueLabel] = useState<"feedback" | "scope" | "build">("build");
@@ -748,9 +782,10 @@ function AppDetailView(props: {
     setBusy(label);
     try {
       await fn();
-      props.onRefresh();
+      if (label !== "delete") props.onRefresh();
     } catch (err) {
       props.notify("err", err instanceof Error ? err.message : `${label} failed`);
+      if (["deploy", "preview", "rollback"].includes(label)) props.onRefresh();
     } finally {
       setBusy(null);
     }
@@ -783,14 +818,16 @@ function AppDetailView(props: {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <a
-            href={app.liveUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="min-h-11 px-3.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 flex items-center text-sm text-zinc-200"
-          >
-            Open Live ↗
-          </a>
+          {app.activeSha && (
+            <a
+              href={app.liveUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="min-h-11 px-3.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 flex items-center text-sm text-zinc-200"
+            >
+              Open Live ↗
+            </a>
+          )}
           <button
             type="button"
             disabled={busy !== null}
@@ -806,7 +843,7 @@ function AppDetailView(props: {
           </button>
           <button
             type="button"
-            disabled={busy !== null}
+            disabled={busy !== null || !props.detail.canRollback}
             onClick={() =>
               void runAction("rollback", async () => {
                 await api.rollback(app.slug);
@@ -847,6 +884,96 @@ function AppDetailView(props: {
 
       {props.tab === "overview" && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          {/* Deploys History */}
+          <div className="lg:col-span-2 rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5 space-y-3">
+            <h2 className="font-semibold text-white">Recent Deploys & Previews</h2>
+            <form
+              className="flex flex-wrap gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void runAction("preview", async () => {
+                  await api.deploy(app.slug, "preview", branch.trim());
+                  props.notify("ok", "Preview is ready");
+                });
+              }}
+            >
+              <input
+                aria-label="Preview branch"
+                required
+                value={branch}
+                onChange={(e) => setBranch(e.target.value)}
+                className="min-h-11 flex-1 min-w-0 rounded-lg bg-zinc-950 border border-zinc-800 px-3 text-sm"
+              />
+              <button
+                disabled={busy !== null}
+                type="submit"
+                className="min-h-11 rounded-lg px-4 bg-zinc-800 hover:bg-zinc-700 text-sm font-medium"
+              >
+                {busy === "preview" ? "Building…" : "Preview"}
+              </button>
+            </form>
+            {deploys.length === 0 ? (
+              <p className="text-sm text-zinc-400">
+                Preview a branch with placeholder secrets, or deploy {app.branch} to production.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {deploys.map((d) => (
+                  <div
+                    key={d.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-zinc-950 border border-zinc-800 px-3 py-2.5 text-sm"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-xs uppercase px-2 py-0.5 rounded bg-zinc-800 text-zinc-300">
+                        {d.kind}
+                      </span>
+                      <span className="font-mono text-xs text-zinc-300">{d.sha.slice(0, 8)}</span>
+                      <span className="text-xs text-zinc-400 truncate">
+                        {d.ref === d.sha ? "Rollback" : d.ref}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3 text-xs">
+                      <span
+                        className={
+                          d.status === "failed"
+                            ? "text-rose-300"
+                            : d.status === "running"
+                              ? "text-emerald-300"
+                              : "text-zinc-400"
+                        }
+                      >
+                        {d.status}
+                      </span>
+                      {d.status === "running" && d.url && (
+                        <a
+                          href={d.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-emerald-400 hover:underline"
+                        >
+                          Open ↗
+                        </a>
+                      )}
+                    </div>
+                    {d.log && (
+                      <details className="w-full text-xs text-zinc-400">
+                        <summary className="min-h-11 leading-[44px] cursor-pointer">
+                          Release log{" "}
+                          <time className="ml-2 text-zinc-400" dateTime={d.createdAt}>
+                            {new Date(d.createdAt).toLocaleString(undefined, {
+                              dateStyle: "medium",
+                              timeStyle: "short",
+                            })}
+                          </time>
+                        </summary>
+                        <pre className="whitespace-pre-wrap break-words">{d.log}</pre>
+                      </details>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
           {/* Trigger GitHub Issue / Agent Task */}
           <form
             onSubmit={(e) => {
@@ -988,44 +1115,6 @@ function AppDetailView(props: {
               </div>
             )}
           </div>
-
-          {/* Deploys History */}
-          <div className="lg:col-span-2 rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5 space-y-3">
-            <h2 className="font-semibold text-white">Recent Deploys & Previews</h2>
-            {deploys.length === 0 ? (
-              <p className="text-sm text-zinc-400">No deploys yet. Click Deploy to ship main.</p>
-            ) : (
-              <div className="space-y-2">
-                {deploys.map((d) => (
-                  <div
-                    key={d.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-zinc-950 border border-zinc-800 px-3 py-2.5 text-sm"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="text-xs uppercase px-2 py-0.5 rounded bg-zinc-800 text-zinc-300">
-                        {d.kind}
-                      </span>
-                      <span className="font-mono text-xs text-zinc-300">{d.sha.slice(0, 8)}</span>
-                      <span className="text-xs text-zinc-400 truncate">{d.ref}</span>
-                    </div>
-                    <div className="flex items-center gap-3 text-xs">
-                      <span className="text-zinc-400">{d.status}</span>
-                      {d.url && (
-                        <a
-                          href={d.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-emerald-400 hover:underline"
-                        >
-                          Open ↗
-                        </a>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
         </div>
       )}
 
@@ -1089,7 +1178,7 @@ function AppDetailView(props: {
                       <button
                         type="button"
                         onClick={() => setEmails(emails.filter((e) => e !== email))}
-                        className="text-zinc-500 hover:text-rose-400 cursor-pointer"
+                        className="min-h-11 min-w-11 text-zinc-400 hover:text-rose-400 cursor-pointer"
                       >
                         ×
                       </button>
@@ -1104,6 +1193,15 @@ function AppDetailView(props: {
               disabled={busy !== null}
               onClick={() =>
                 void runAction("access", async () => {
+                  if (
+                    accessMode !== "private" &&
+                    !window.confirm(
+                      accessMode === "public"
+                        ? "Allow anyone to open this app?"
+                        : "Allow the listed people to open this app?",
+                    )
+                  )
+                    return;
                   await api.setAccess(app.slug, accessMode, emails);
                   props.notify("ok", `Access updated to ${ACCESS_LABEL[accessMode]}`);
                 })
@@ -1221,7 +1319,8 @@ function AppDetailView(props: {
               disabled={busy !== null}
               onClick={() =>
                 void runAction("pentest", async () => {
-                  await api.pentest(app.slug);
+                  const { scan } = await api.pentest(app.slug);
+                  if (scan.status === "failed") throw new Error("Scan failed. Check scan history.");
                   props.notify("ok", `Pentest complete for ${app.slug}`);
                 })
               }
@@ -1348,7 +1447,7 @@ function SettingsView(props: {
   const [model, setModel] = useState(props.status.pentest.model);
   const [image, setImage] = useState(props.status.pentest.image);
   const [apiKey, setApiKey] = useState("");
-  const [autoOnPublic, setAutoOnPublic] = useState(props.status.pentest.autoOnPublic);
+
   const [githubToken, setGithubToken] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -1361,7 +1460,7 @@ function SettingsView(props: {
         pentestModel: model,
         pentestImage: image,
         pentestApiKey: apiKey || undefined,
-        pentestAutoOnPublic: autoOnPublic,
+
         githubToken: githubToken || undefined,
       });
       setApiKey("");
@@ -1420,20 +1519,15 @@ function SettingsView(props: {
             className="w-full min-h-11 rounded-lg bg-zinc-950 border border-zinc-800 px-3 text-sm text-white"
           />
         </Field>
-        <label className="flex items-center gap-2 text-sm text-zinc-300 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={autoOnPublic}
-            onChange={(e) => setAutoOnPublic(e.target.checked)}
-          />
-          Automatically run pentest when an app is toggled to Public
-        </label>
-
+        <p className="text-xs text-zinc-400">
+          Live access changes check the running container and release health before widening access.
+          Run optional scans from the app page.
+        </p>
         <div className="pt-3 border-t border-zinc-800 space-y-3">
           <h2 className="font-semibold text-white">GitHub Integration</h2>
           <Field
             label={`GitHub PAT ${props.status.hasGithub ? "(connected)" : "(not connected)"}`}
-            hint={`Webhook endpoint: ${props.status.mode === "live" ? `https://hq.${props.status.domain}` : `http://hq.${props.status.domain}:8080`}/api/webhooks/github (events: push, pull_request)`}
+            hint={`Webhook endpoint: ${props.status.mode === "live" ? `https://hq.${props.status.domain}` : `${window.location.origin}`}/api/webhooks/github (events: push, pull_request)`}
           >
             <input
               type="password"
@@ -1450,9 +1544,19 @@ function SettingsView(props: {
             <button
               type="button"
               onClick={async () => {
-                const res = await api.saveSettings({ rotateApiToken: true });
-                if (res.apiToken) {
-                  props.onNewCreds({ apiToken: res.apiToken, webhookSecret: "(unchanged)" });
+                if (
+                  !window.confirm(
+                    "Rotate this credential? The old value will stop working immediately.",
+                  )
+                )
+                  return;
+                try {
+                  const res = await api.saveSettings({ rotateApiToken: true });
+                  if (res.apiToken) {
+                    props.onNewCreds({ apiToken: res.apiToken, webhookSecret: "(unchanged)" });
+                  }
+                } catch (err) {
+                  props.notify("err", err instanceof Error ? err.message : "Rotation failed");
                 }
               }}
               className="min-h-11 px-4 rounded-lg border border-zinc-800 bg-zinc-950 hover:bg-zinc-800 text-sm text-zinc-300 cursor-pointer"
@@ -1462,12 +1566,22 @@ function SettingsView(props: {
             <button
               type="button"
               onClick={async () => {
-                const res = await api.saveSettings({ rotateWebhookSecret: true });
-                if (res.webhookSecret) {
-                  props.onNewCreds({
-                    apiToken: "(unchanged)",
-                    webhookSecret: res.webhookSecret,
-                  });
+                if (
+                  !window.confirm(
+                    "Rotate this credential? The old value will stop working immediately.",
+                  )
+                )
+                  return;
+                try {
+                  const res = await api.saveSettings({ rotateWebhookSecret: true });
+                  if (res.webhookSecret) {
+                    props.onNewCreds({
+                      apiToken: "(unchanged)",
+                      webhookSecret: res.webhookSecret,
+                    });
+                  }
+                } catch (err) {
+                  props.notify("err", err instanceof Error ? err.message : "Rotation failed");
                 }
               }}
               className="min-h-11 px-4 rounded-lg border border-zinc-800 bg-zinc-950 hover:bg-zinc-800 text-sm text-zinc-300 cursor-pointer"
@@ -1530,7 +1644,7 @@ function AddAppModal(props: {
           <button
             type="button"
             onClick={props.onClose}
-            className="min-h-10 min-w-10 text-zinc-400 hover:text-white cursor-pointer"
+            className="min-h-11 min-w-11 text-zinc-400 hover:text-white cursor-pointer"
           >
             ✕
           </button>
@@ -1571,6 +1685,14 @@ function AddAppModal(props: {
             </Field>
           )}
 
+          <Field label="Branch">
+            <input
+              required
+              value={branch}
+              onChange={(e) => setBranch(e.target.value)}
+              className="w-full min-h-11 rounded-lg bg-zinc-950 border border-zinc-800 px-3 text-sm text-white"
+            />
+          </Field>
           <Field label="GitHub Repository">
             <input
               required

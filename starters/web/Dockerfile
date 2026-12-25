@@ -21,4 +21,5 @@ COPY --from=builder --chown=appuser:appuser /src/dist /srv
 USER appuser
 EXPOSE 8080
 
+HEALTHCHECK CMD wget -qO- http://127.0.0.1:8080/healthz || exit 1
 CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]

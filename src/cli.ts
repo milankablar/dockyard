@@ -2,9 +2,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { waitForJob } from "./client-job.ts";
+import { templates } from "./starters.ts" with { type: "macro" };
+import { SlugSchema } from "./types.ts";
 
 const VERSION = "2.0.0";
-const CONFIG_PATH = path.join(os.homedir(), ".dockyard.json");
+const CONFIG_PATH = process.env.DOCKYARD_CONFIG ?? path.join(os.homedir(), ".dockyard.json");
 
 interface CliConfig {
   url: string;
@@ -27,12 +30,27 @@ async function api<T>(method: string, route: string, body?: unknown): Promise<T>
   const cfg = loadConfig();
   const res = await fetch(`${cfg.url.replace(/\/$/, "")}${route}`, {
     method,
+    redirect: "manual",
+    signal: AbortSignal.timeout(60000),
     headers: {
+      ...(process.env.CF_ACCESS_CLIENT_ID && process.env.CF_ACCESS_CLIENT_SECRET
+        ? {
+            "CF-Access-Client-Id": process.env.CF_ACCESS_CLIENT_ID,
+            "CF-Access-Client-Secret": process.env.CF_ACCESS_CLIENT_SECRET,
+          }
+        : {}),
+      ...(process.env.CF_ACCESS_TOKEN
+        ? { Cookie: `CF_Authorization=${process.env.CF_ACCESS_TOKEN}` }
+        : {}),
       Authorization: `Bearer ${cfg.token}`,
       "Content-Type": "application/json",
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+  if (!res.headers.get("content-type")?.includes("application/json"))
+    fail(
+      "Expected HQ JSON. Check the URL and supply a Cloudflare Access session via CF_ACCESS_TOKEN for Live HQ.",
+    );
   const text = await res.text();
   const data = text ? (JSON.parse(text) as T & { error?: unknown }) : ({} as T);
   if (!res.ok) {
@@ -40,29 +58,40 @@ async function api<T>(method: string, route: string, body?: unknown): Promise<T>
       `HTTP ${res.status}: ${typeof (data as { error?: unknown }).error === "string" ? (data as { error: string }).error : text}`,
     );
   }
+  if (
+    res.status === 202 &&
+    typeof data === "object" &&
+    data &&
+    "job" in data &&
+    typeof data.job === "string"
+  )
+    return waitForJob<T>(data.job, route, (url) => api("GET", url));
   return data;
 }
 
-function scaffoldNew(slug: string, kind: "web" | "app"): void {
-  if (!/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(slug)) {
-    fail("Slug must be lowercase alphanumeric with hyphens (e.g. my-app)");
+function scaffoldNew(slug: string, kind: "web" | "app", sqlite: boolean): void {
+  const parsed = SlugSchema.safeParse(slug);
+  if (!parsed.success) fail(parsed.error.issues[0]?.message ?? "Invalid slug");
+  if (sqlite && kind === "web") fail("SQLite requires the app starter");
+  const starter = templates()[kind];
+  if (sqlite) {
+    starter["app.yaml"] = String(starter["app.yaml"]).replace("db: none", "db: sqlite");
+    starter.Dockerfile = String(starter.Dockerfile).replace(
+      "USER bun",
+      "ENV DOCKYARD_DATABASE_PATH=/data/app.db\nUSER bun",
+    );
   }
-  const starterDir = path.resolve(import.meta.dir, "..", "starters", kind);
-  if (!fs.existsSync(starterDir)) {
-    fail(`Starter "${kind}" not found at ${starterDir}`);
-  }
-  const destDir = path.resolve(process.cwd(), slug);
-  if (fs.existsSync(destDir)) fail(`Directory already exists: ${destDir}`);
-
-  fs.cpSync(starterDir, destDir, { recursive: true });
-  for (const file of ["app.yaml", "package.json", "index.html", "AGENTS.md"]) {
-    const p = path.join(destDir, file);
-    if (!fs.existsSync(p)) continue;
-    const updated = fs
-      .readFileSync(p, "utf8")
-      .replaceAll("__APP_SLUG__", slug)
-      .replaceAll("my-app", slug);
-    fs.writeFileSync(p, updated);
+  const dest = path.resolve(process.cwd(), slug);
+  if (fs.existsSync(dest)) fail(`Directory already exists: ${dest}`);
+  fs.mkdirSync(dest);
+  for (const [file, text] of Object.entries(starter)) {
+    const target = path.join(dest, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(
+      target,
+      text.replaceAll(/my-dockyard-app|my-web-app|my-app|__APP_SLUG__/g, slug),
+      { flag: "wx" },
+    );
   }
   console.log(`Scaffolded ${kind} starter in ./${slug}`);
 }
@@ -72,7 +101,7 @@ function printHelp(): void {
 
 Usage:
   dockyard init <hq-url> <token>    Save HQ URL and API token to ~/.dockyard.json
-  dockyard new <slug> [--web|--app] Scaffold a new repo from a Dockyard starter
+  dockyard new <slug> [--web|--app] [--db] Scaffold a new repo from a Dockyard starter
   dockyard status                   Show HQ status and registered apps
   dockyard deploy <slug> [branch]   Deploy production container for an app
   dockyard preview <slug> <branch>  Deploy an isolated preview container
@@ -98,11 +127,18 @@ async function main(): Promise<void> {
   switch (cmd) {
     case "init": {
       const url = args[1];
-      const token = args[2];
+      const token = process.env.DOCKYARD_TOKEN ?? args[2];
       if (!url || !token) fail("Usage: dockyard init <hq-url> <api-token>");
+      const parsed = new URL(url);
+      if (
+        parsed.protocol !== "https:" &&
+        !["127.0.0.1", "localhost", "hq.localhost"].includes(parsed.hostname)
+      )
+        fail("Use HTTPS for Live HQ");
       fs.writeFileSync(CONFIG_PATH, `${JSON.stringify({ url, token }, null, 2)}\n`, {
         mode: 0o600,
       });
+      fs.chmodSync(CONFIG_PATH, 0o600);
       console.log(`Saved config to ${CONFIG_PATH}`);
       return;
     }
@@ -110,7 +146,7 @@ async function main(): Promise<void> {
       const slug = args[1];
       if (!slug) fail("Usage: dockyard new <slug> [--web|--app]");
       const kind = args.includes("--web") ? "web" : "app";
-      scaffoldNew(slug, kind);
+      scaffoldNew(slug, kind, args.includes("--db"));
       return;
     }
     case "status": {
@@ -191,4 +227,4 @@ async function main(): Promise<void> {
   }
 }
 
-await main();
+await main().catch((e) => fail(e instanceof Error ? e.message : "Request failed"));

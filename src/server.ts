@@ -2,26 +2,32 @@ import fs from "node:fs";
 import path from "node:path";
 import { Hono } from "hono";
 import { z } from "zod";
-import { extractCfAccessJwt, requireAuth, verifyCfAccessJwt } from "./auth.ts";
+import { appIdentity, extractCfAccessJwt, requireAuth } from "./auth.ts";
 import type { CaddyClient } from "./caddy.ts";
 import type { CloudflareClient } from "./cloudflare.ts";
 import type { Store } from "./db.ts";
 import {
+  changeAccess,
   type DeployContext,
-  deleteCloudflareAccessForApp,
+  deleteApp,
   deployApp,
-  stopPreview,
-  syncCaddy,
-  syncCloudflareAccessForApp,
+  localSuffix,
+  rollback,
+  withAppLock,
 } from "./deploy.ts";
 import type { DockerClient } from "./docker.ts";
+import { deliver } from "./events.ts";
 import { FEEDBACK_WIDGET_JS } from "./feedback.ts";
 import { type GitHubClient, verifyWebhookSignature } from "./github.ts";
+import { Jobs } from "./jobs.ts";
 import { runPentest } from "./pentest.ts";
 import { generateToken, hashToken, type SecretBox } from "./secrets.ts";
+import { provision, SetupSchema } from "./setup.ts";
+import { Ref, Repo } from "./source.ts";
 import { AccessModeSchema, SlugSchema } from "./types.ts";
 
 export interface ServerDeps {
+  requireProxy?: boolean;
   store: Store;
   secrets: SecretBox;
   docker: DockerClient;
@@ -36,27 +42,12 @@ export interface ServerDeps {
   dataVolumePrefix: string;
 }
 
-const SetupSchema = z.discriminatedUnion("mode", [
-  z.object({
-    mode: z.literal("local"),
-    ownerEmail: z.string().optional().default("local@localhost"),
-    githubToken: z.string().optional(),
-  }),
-  z.object({
-    mode: z.literal("live"),
-    domain: z.string().min(3),
-    ownerEmail: z.string().email(),
-    githubToken: z.string().min(10),
-    cfToken: z.string().min(10),
-  }),
-]);
-
 const CreateAppSchema = z.object({
   slug: SlugSchema,
-  repo: z.string().regex(/^[^/\s]+\/[^/\s]+$/, "Expected owner/repo"),
-  branch: z.string().min(1).default("main"),
+  repo: Repo,
+  branch: Ref.default("main"),
   port: z.number().int().min(1).max(65535).default(3000),
-  accessMode: AccessModeSchema.default("private"),
+  accessMode: z.literal("private").default("private"),
   allowlistEmails: z.array(z.string().email()).default([]),
 });
 
@@ -82,18 +73,36 @@ export function createServer(deps: ServerDeps): Hono {
       | 500;
     return c.json({ error: err.message || "Internal Server Error" }, status);
   });
-  const deployCtx: DeployContext = {
-    store: deps.store,
-    secrets: deps.secrets,
-    docker: deps.docker,
-    caddy: deps.caddy,
-    cloudflare: deps.cloudflare,
-    caddyContainer: deps.caddyContainer,
-    dockyardUpstream: deps.dockyardUpstream,
-    controlNetwork: deps.controlNetwork,
-    dataVolumePrefix: deps.dataVolumePrefix,
-  };
-
+  const deployCtx: DeployContext = deps;
+  const jobs = new Jobs();
+  const setupJobs = new Jobs();
+  let configuring = false;
+  const limits = new Map<string, { until: number; count: number }>();
+  app.use("*", async (c, next) => {
+    await next();
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("X-Frame-Options", "DENY");
+    c.header("Referrer-Policy", "no-referrer");
+    if (c.req.path.startsWith("/api/")) c.header("Cache-Control", "no-store");
+  });
+  const identity = (slug: string, request: Request) =>
+    appIdentity(
+      deps.store,
+      slug,
+      (request.headers.get("host") ?? new URL(request.url).host).split(":")[0] ?? "",
+      extractCfAccessJwt((name) => request.headers.get(name) ?? undefined),
+    );
+  app.get("/internal/authorize/:slug", async (c) => {
+    const actor = await identity(c.req.param("slug"), c.req.raw);
+    if (!actor) return c.text("Access denied", 403);
+    if (actor.email) c.header("X-Dockyard-User-Email", actor.email);
+    c.header("X-Dockyard-User-Role", actor.role);
+    return c.body(null, 204);
+  });
+  app.get("/api/setup/jobs/:id", (c) => {
+    const job = setupJobs.read(c.req.param("id"), true);
+    return job ? c.json(job) : c.json({ error: "Setup result expired" }, 404);
+  });
   // --- Public & utility routes ---
   app.get("/healthz", (c) => c.json({ ok: true, sha: deps.commitSha }));
 
@@ -110,7 +119,7 @@ export function createServer(deps: ServerDeps): Hono {
     const parsed = FeedbackPayloadSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
 
-    const slug = c.req.header("x-dockyard-app-slug") ?? parsed.data.slug;
+    const slug = c.req.header("x-dockyard-app-slug");
     if (!slug) return c.json({ error: "Missing app slug" }, 400);
 
     const target = deps.store.getApp(slug);
@@ -119,24 +128,16 @@ export function createServer(deps: ServerDeps): Hono {
     const cfg = deps.store.getConfig();
     if (!cfg.githubTokenEnc) return c.json({ error: "GitHub is not configured" }, 400);
 
-    // In live mode, require a cryptographically verified Cloudflare Access JWT to grant owner
-    // trigger labels (`scope`/`build`) so spoofed headers on public apps cannot trigger agents.
-    let sender = "anonymous";
-    let isOwner = false;
-    if (cfg.mode === "live") {
-      const jwt = extractCfAccessJwt((name) => c.req.header(name));
-      if (jwt && cfg.cfTeamDomain) {
-        const verified = await verifyCfAccessJwt(jwt, cfg.cfTeamDomain);
-        if (verified) {
-          sender = verified.email;
-          isOwner = Boolean(cfg.ownerEmail && verified.email === cfg.ownerEmail.toLowerCase());
-        }
-      }
-    } else {
-      sender = c.req.header("cf-access-authenticated-user-email") || cfg.ownerEmail || "local";
-      isOwner = true;
+    const actor = await identity(slug, c.req.raw);
+    if (!actor?.feedback) return c.json({ error: "Feedback unavailable" }, 403);
+    let bucket = limits.get(slug);
+    if (!bucket || Date.now() > bucket.until) {
+      bucket = { until: Date.now() + 60000, count: 0 };
+      limits.set(slug, bucket);
     }
-
+    if (++bucket.count > 10) return c.json({ error: "Try again later" }, 429);
+    const sender = actor.email || "anonymous";
+    const isOwner = actor.role === "owner";
     const label = isOwner ? parsed.data.mode : "feedback";
     const labels = label === "feedback" ? ["feedback"] : ["feedback", label];
 
@@ -174,49 +175,9 @@ export function createServer(deps: ServerDeps): Hono {
     }
 
     const event = c.req.header("x-github-event") ?? "";
-    const payload = JSON.parse(rawBody) as {
-      action?: string;
-      ref?: string;
-      repository?: { full_name?: string };
-      pull_request?: { number?: number; head?: { ref?: string; sha?: string } };
-    };
-    const fullName = payload.repository?.full_name;
-    if (!fullName) return c.json({ ok: true, ignored: true });
-
-    const matched = deps.store
-      .listApps()
-      .filter((a) => a.repo.toLowerCase() === fullName.toLowerCase());
-    if (matched.length === 0) return c.json({ ok: true, ignored: true });
-
-    for (const target of matched) {
-      if (event === "push" && payload.ref === `refs/heads/${target.branch}`) {
-        void deployApp(deployCtx, { slug: target.slug, kind: "prod", ref: target.branch }).catch(
-          () => {},
-        );
-      } else if (
-        event === "pull_request" &&
-        payload.action === "closed" &&
-        payload.pull_request?.head?.ref
-      ) {
-        void stopPreview(deployCtx, target.slug, payload.pull_request.head.ref).catch(() => {});
-      } else if (
-        event === "pull_request" &&
-        (payload.action === "opened" ||
-          payload.action === "synchronize" ||
-          payload.action === "reopened") &&
-        payload.pull_request?.number &&
-        payload.pull_request.head?.ref
-      ) {
-        const prRef = payload.pull_request.head.ref;
-        void deployApp(deployCtx, {
-          slug: target.slug,
-          kind: "preview",
-          ref: prRef,
-          sha: payload.pull_request.head.sha,
-        }).catch(() => {});
-      }
-    }
-    return c.json({ ok: true });
+    return deliver(deployCtx, event, rawBody)
+      ? c.json({ ok: true })
+      : c.json({ error: "Malformed delivery" }, 400);
   });
 
   // --- Authenticated HQ API ---
@@ -237,7 +198,6 @@ export function createServer(deps: ServerDeps): Hono {
         model: cfg.pentestModel ?? "",
         image: cfg.pentestImage ?? "ghcr.io/milankablar/dockyard-scanner:latest",
         hasApiKey: Boolean(cfg.pentestApiKeyEnc),
-        autoOnPublic: Boolean(cfg.pentestAutoOnPublic),
       },
       commitSha: deps.commitSha,
     });
@@ -247,83 +207,22 @@ export function createServer(deps: ServerDeps): Hono {
     const parsed = SetupSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
 
-    const apiToken = generateToken("dy");
-    const webhookSecret = generateToken("whsec");
-
-    if (parsed.data.mode === "local") {
-      const patch: Record<string, unknown> = {
-        mode: "local",
-        domain: "localhost",
-        ownerEmail: parsed.data.ownerEmail,
-        apiTokenHash: hashToken(apiToken),
-        githubWebhookSecretEnc: deps.secrets.encrypt(webhookSecret),
-      };
-      if (parsed.data.githubToken?.trim()) {
-        await deps.github.verifyToken(parsed.data.githubToken.trim());
-        patch.githubTokenEnc = deps.secrets.encrypt(parsed.data.githubToken.trim());
-      }
-      deps.store.saveConfig(patch);
-      await syncCaddy(deployCtx).catch(() => {});
-      return c.json({ ok: true, mode: "local", apiToken, webhookSecret });
-    }
-
-    const { domain, ownerEmail, githubToken, cfToken } = parsed.data;
-    await deps.github.verifyToken(githubToken);
-    const { accountId, zoneId } = await deps.cloudflare.resolveZone(cfToken, domain);
-    const teamDomain = await deps.cloudflare.getTeamDomain(cfToken, accountId);
-    const cfCtx = { token: cfToken, accountId, zoneId, domain };
-    const { tunnelId, tunnelToken } = await deps.cloudflare.ensureTunnel(cfCtx);
-    const prevCfg = deps.store.getConfig();
-    const hqAccess = await deps.cloudflare.syncAccessApp(cfCtx, {
-      name: "Dockyard HQ",
-      hostname: `hq.${domain}`,
-      mode: "private",
-      ownerEmail,
-      allowlistEmails: [],
-      existingAppId: prevCfg.cfHqAccessAppId ?? null,
-    });
-    // Wildcard owner-only Access App ensures PR previews (*--<slug>.<domain>) fail closed.
-    const wildcardAccess = await deps.cloudflare.syncAccessApp(cfCtx, {
-      name: `Dockyard Previews (*.${domain})`,
-      hostname: `*.${domain}`,
-      mode: "private",
-      ownerEmail,
-      allowlistEmails: [],
-      existingAppId: prevCfg.cfWildcardAccessAppId ?? null,
-    });
-
-    deps.store.saveConfig({
-      mode: "live",
-      domain,
-      ownerEmail,
-      apiTokenHash: hashToken(apiToken),
-      githubTokenEnc: deps.secrets.encrypt(githubToken),
-      githubWebhookSecretEnc: deps.secrets.encrypt(webhookSecret),
-      cfTokenEnc: deps.secrets.encrypt(cfToken),
-      cfAccountId: accountId,
-      cfZoneId: zoneId,
-      cfTunnelId: tunnelId,
-      cfTunnelTokenEnc: deps.secrets.encrypt(tunnelToken),
-      cfTeamDomain: teamDomain,
-      cfHqAccessAppId: hqAccess.appId ?? undefined,
-      cfHqAud: hqAccess.aud ?? undefined,
-      cfWildcardAccessAppId: wildcardAccess.appId ?? undefined,
-      cfWildcardAccessAud: wildcardAccess.aud ?? undefined,
-    });
-
-    await deps.docker
-      .ensureCloudflared(tunnelToken, deps.controlNetwork, { forceRestart: true })
-      .catch(() => {});
-    await syncCaddy(deployCtx).catch(() => {});
-
-    return c.json({
-      ok: true,
-      mode: "live",
-      hqUrl: `https://hq.${domain}`,
-      webhookUrl: `https://hq.${domain}/api/webhooks/github`,
-      apiToken,
-      webhookSecret,
-    });
+    if (configuring) return c.json({ error: "Setup in progress" }, 409);
+    configuring = true;
+    return c.json(
+      setupJobs.start(() =>
+        provision(deps, parsed.data).finally(() => {
+          configuring = false;
+        }),
+      ),
+      202,
+    );
+  });
+  api.get("/jobs/:id", (c) => {
+    const result = jobs.read(c.req.param("id"));
+    return result
+      ? c.json(result)
+      : c.json({ error: "Job expired or server restarted. Check release history." }, 404);
   });
 
   api.put("/settings", async (c) => {
@@ -334,7 +233,7 @@ export function createServer(deps: ServerDeps): Hono {
         pentestModel: z.string().optional(),
         pentestApiKey: z.string().optional(),
         pentestImage: z.string().optional(),
-        pentestAutoOnPublic: z.boolean().optional(),
+
         rotateApiToken: z.boolean().optional(),
         rotateWebhookSecret: z.boolean().optional(),
       })
@@ -353,9 +252,6 @@ export function createServer(deps: ServerDeps): Hono {
       patch.pentestBaseUrl = body.data.pentestBaseUrl.trim();
     if (body.data.pentestModel !== undefined) patch.pentestModel = body.data.pentestModel.trim();
     if (body.data.pentestImage !== undefined) patch.pentestImage = body.data.pentestImage.trim();
-    if (body.data.pentestAutoOnPublic !== undefined) {
-      patch.pentestAutoOnPublic = body.data.pentestAutoOnPublic;
-    }
     if (body.data.pentestApiKey?.trim()) {
       patch.pentestApiKeyEnc = deps.secrets.encrypt(body.data.pentestApiKey.trim());
     }
@@ -433,6 +329,7 @@ export function createServer(deps: ServerDeps): Hono {
     const ghToken = cfg.githubTokenEnc ? deps.secrets.decrypt(cfg.githubTokenEnc) : "";
     return c.json({
       app: sanitizeApp(item, cfg.mode, cfg.domain),
+      canRollback: Boolean(deps.store.previousRelease(item.slug, item.activeSha)),
       deploys: deps.store.listDeploys(item.slug, 15),
       scans: deps.store.listScans(item.slug, 10),
       pulse: ghToken ? await deps.github.getRepoPulse(ghToken, item.repo) : null,
@@ -442,59 +339,43 @@ export function createServer(deps: ServerDeps): Hono {
   api.delete("/apps/:slug", async (c) => {
     const item = deps.store.getApp(c.req.param("slug"));
     if (!item) return c.json({ error: "Not found" }, 404);
-    if (item.activeContainer) {
-      await deps.docker.stopAndRemove(item.activeContainer).catch(() => {});
-    }
-    for (const preview of deps.store.listActivePreviews()) {
-      if (preview.slug === item.slug && preview.containerName) {
-        await deps.docker.stopAndRemove(preview.containerName).catch(() => {});
-      }
-    }
-    const appNet = `dockyard-app-${item.slug}`;
-    await deps.docker.disconnectNetwork(deps.caddyContainer, appNet).catch(() => {});
-    await deps.docker.removeNetwork(appNet).catch(() => {});
-    await deleteCloudflareAccessForApp(deployCtx, item).catch(() => {});
-
-    deps.store.deleteApp(item.slug);
-    await syncCaddy(deployCtx).catch(() => {});
-    return c.json({ ok: true });
+    return c.json(
+      jobs.start(async () => {
+        await deleteApp(deps, item.slug);
+        return { ok: true };
+      }),
+      202,
+    );
   });
 
   api.post("/apps/:slug/deploy", async (c) => {
     const body = z
-      .object({ kind: z.enum(["prod", "preview"]).default("prod"), ref: z.string().optional() })
-      .safeParse(await c.req.json().catch(() => ({})));
+      .object({ kind: z.enum(["prod", "preview"]).default("prod"), ref: Ref.optional() })
+      .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: body.error.flatten() }, 400);
-    const result = await deployApp(deployCtx, {
-      slug: c.req.param("slug"),
-      kind: body.data.kind,
-      ref: body.data.ref,
-    });
-    return c.json({ deploy: result });
+    if (!deps.store.getApp(c.req.param("slug"))) return c.json({ error: "Not found" }, 404);
+    return c.json(
+      jobs.start(async () => ({
+        deploy: await deployApp(deployCtx, {
+          slug: c.req.param("slug"),
+          kind: body.data.kind,
+          ref: body.data.ref,
+        }),
+      })),
+      202,
+    );
   });
 
   api.post("/apps/:slug/rollback", async (c) => {
     const slug = c.req.param("slug");
     const item = deps.store.getApp(slug);
     if (!item) return c.json({ error: "Not found" }, 404);
-    const prev = deps.store
-      .listDeploys(slug, 30)
-      .find(
-        (d) =>
-          d.kind === "prod" &&
-          (d.status === "stopped" || d.status === "running") &&
-          d.sha !== "head" &&
-          d.sha !== item.activeSha,
-      );
-    if (!prev) return c.json({ error: "No previous deploy to roll back to" }, 400);
-    const result = await deployApp(deployCtx, {
-      slug,
-      kind: "prod",
-      ref: prev.sha,
-      sha: prev.sha,
-      useExistingImage: true,
-    });
-    return c.json({ deploy: result });
+    if (!deps.store.previousRelease(slug, item.activeSha))
+      return c.json({ error: "No previous production release" }, 400);
+    return c.json(
+      jobs.start(async () => ({ deploy: await rollback(deps, slug) })),
+      202,
+    );
   });
 
   api.put("/apps/:slug/access", async (c) => {
@@ -508,59 +389,71 @@ export function createServer(deps: ServerDeps): Hono {
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: body.error.flatten() }, 400);
 
-    let updated = deps.store.upsertApp({
-      ...item,
-      accessMode: body.data.accessMode,
-      allowlistEmails: body.data.allowlistEmails,
-    });
-    updated = await syncCloudflareAccessForApp(deployCtx, updated);
-    await syncCaddy(deployCtx).catch(() => {});
-
-    const cfg = deps.store.getConfig();
-    if (body.data.accessMode === "public" && cfg.pentestAutoOnPublic && updated.activeSha) {
-      void runPentest(
-        { store: deps.store, secrets: deps.secrets, docker: deps.docker },
-        item.slug,
-      ).catch(() => {});
-    }
-    return c.json({ app: sanitizeApp(updated, cfg.mode, cfg.domain) });
+    return c.json(
+      jobs.start(async () => {
+        const updated = await changeAccess(deps, item.slug, body.data);
+        const cfg = deps.store.getConfig();
+        return { app: sanitizeApp(updated, cfg.mode, cfg.domain) };
+      }),
+      202,
+    );
   });
 
-  // Write-only secrets management: values are encrypted at rest and never returned in plaintext.
   api.put("/apps/:slug/env", async (c) => {
     const item = deps.store.getApp(c.req.param("slug"));
     if (!item) return c.json({ error: "Not found" }, 404);
     const body = z
       .object({
-        set: z.record(z.string().min(1), z.string()).default({}),
+        set: z
+          .record(
+            z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
+            z
+              .string()
+              .min(1)
+              .refine((v) => !v.includes("\0")),
+          )
+          .default({}),
         unset: z.array(z.string().min(1)).default([]),
       })
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: body.error.flatten() }, 400);
 
-    const nextEnv = { ...item.envEnc };
-    for (const key of body.data.unset) delete nextEnv[key];
-    for (const [k, v] of Object.entries(body.data.set)) {
-      nextEnv[k] = deps.secrets.encrypt(v);
-    }
-    const updated = deps.store.upsertApp({ ...item, envEnc: nextEnv });
-    return c.json({ envKeys: Object.keys(updated.envEnc).sort() });
+    return c.json(
+      jobs.start(() =>
+        withAppLock(item.slug, async () => {
+          const current = deps.store.getApp(item.slug);
+          if (!current) throw new Error("App removed");
+          const nextEnv = { ...current.envEnc };
+          for (const key of body.data.unset) delete nextEnv[key];
+          for (const [k, v] of Object.entries(body.data.set)) {
+            nextEnv[k] = deps.secrets.encrypt(v);
+          }
+          const updated = deps.store.upsertApp({ ...current, envEnc: nextEnv });
+          return { envKeys: Object.keys(updated.envEnc).sort() };
+        }),
+      ),
+      202,
+    );
   });
 
   api.get("/apps/:slug/logs", async (c) => {
     const item = deps.store.getApp(c.req.param("slug"));
     if (!item) return c.json({ error: "Not found" }, 404);
     if (!item.activeContainer) return c.json({ logs: "Container is not running yet." });
-    const logs = await deps.docker.logs(item.activeContainer, 200);
+    let logs = await deps.docker.logs(item.activeContainer, 200);
+    for (const value of Object.values(deps.secrets.decryptMap(item.envEnc)))
+      if (value) logs = logs.replaceAll(value, "[redacted]");
     return c.json({ logs });
   });
 
   api.post("/apps/:slug/pentest", async (c) => {
-    const scan = await runPentest(
-      { store: deps.store, secrets: deps.secrets, docker: deps.docker },
-      c.req.param("slug"),
+    const slug = c.req.param("slug");
+    if (!deps.store.getApp(slug)?.activeSha)
+      return c.json({ error: "App has no deployed image" }, 409);
+    return c.json(
+      jobs.start(async () => ({ scan: await withAppLock(slug, () => runPentest(deps, slug)) })),
+      202,
     );
-    return c.json({ scan });
   });
 
   api.post("/apps/:slug/scans/:scanId/issue", async (c) => {
@@ -639,6 +532,7 @@ export function createServer(deps: ServerDeps): Hono {
     return c.json({ issue }, 201);
   });
 
+  api.all("*", (c) => c.json({ error: "Unknown API endpoint" }, 404));
   app.route("/api", api);
 
   // --- Static HQ Web UI ---
@@ -664,7 +558,7 @@ export function createServer(deps: ServerDeps): Hono {
 
 function sanitizeApp(app: ReturnType<Store["listApps"]>[number], mode: string, domain: string) {
   const scheme = mode === "live" ? "https" : "http";
-  const suffix = mode === "live" ? "" : ":8080";
+  const suffix = mode === "live" ? "" : localSuffix();
   return {
     slug: app.slug,
     repo: app.repo,

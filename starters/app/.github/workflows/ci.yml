@@ -1,0 +1,22 @@
+name: CI
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  secrets-scan:
+    uses: milankablar/dockyard/.github/workflows/reusable-gitleaks.yml@v1
+  verify:
+    uses: milankablar/dockyard/.github/workflows/reusable-guardrails.yml@v1
+  docker:
+    uses: milankablar/dockyard/.github/workflows/reusable-docker-smoke.yml@v1
+    with:
+      port: 3000
+  merge:
+    needs: [secrets-scan, verify, docker]
+    if: contains(github.event.pull_request.labels.*.name, 'auto-merge') && !github.event.pull_request.draft
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: milankablar/dockyard/.github/workflows/reusable-auto-merge.yml@v1
