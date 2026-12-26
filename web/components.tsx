@@ -25,13 +25,65 @@ export const BTN_SEC =
 export const BTN_PRI =
   "min-h-11 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-semibold text-sm cursor-pointer";
 
-export function Field(props: { label: string; hint?: string; children: ReactNode }) {
+export const CF_TOKEN_URL = `https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=${encodeURIComponent(
+  JSON.stringify([
+    { key: "zone", type: "read" },
+    { key: "dns", type: "edit" },
+    { key: "argotunnel", type: "edit" },
+    { key: "access", type: "edit" },
+    { key: "access_acct", type: "read" },
+  ]),
+)}&accountId=*&zoneId=all&name=Dockyard+Control+Plane`;
+
+export function Field(props: {
+  label: string;
+  action?: ReactNode;
+  hint?: string;
+  children: ReactNode;
+}) {
   return (
     <div className="block space-y-1.5">
-      <div className="text-xs font-medium text-zinc-300">{props.label}</div>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-zinc-300">
+        <span>{props.label}</span>
+        {props.action}
+      </div>
       {props.children}
       {props.hint && <div className="text-[11px] text-zinc-500">{props.hint}</div>}
     </div>
+  );
+}
+
+export function CfTokenField(props: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+  required?: boolean;
+}) {
+  return (
+    <Field
+      label={props.label}
+      action={
+        <a
+          href={CF_TOKEN_URL}
+          target="_blank"
+          rel="noreferrer"
+          className="text-emerald-400 hover:text-emerald-300 underline"
+        >
+          Create scoped token ↗
+        </a>
+      }
+      hint="Zone: Read, DNS: Edit, Cloudflare Tunnel: Edit, Access: Apps & Policies: Edit, Access: Organizations: Read"
+    >
+      <input
+        required={props.required}
+        type="password"
+        value={props.value}
+        onChange={(e) => props.onChange(e.target.value)}
+        placeholder={props.placeholder}
+        className={INPUT_CLS}
+      />
+    </Field>
   );
 }
 

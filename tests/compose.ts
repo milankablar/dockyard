@@ -17,6 +17,7 @@ const env = {
   DOCKYARD_CONTAINER: slug,
   DOCKYARD_VOLUME_PREFIX: slug,
   DOCKYARD_IMAGE: `${slug}:test`,
+  DOCKYARD_ALLOW_LOCAL_MODE: "true",
 };
 function run(args: string[], optional = false) {
   const p = Bun.spawnSync(args, { env, cwd: dir, timeout: 240000 });

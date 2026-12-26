@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright";
 import { CaddyClient } from "../src/caddy.ts";
+import { waitForJob } from "../src/client-job.ts";
 import { CloudflareClient } from "../src/cloudflare.ts";
 import { Store } from "../src/db.ts";
 import { DockerClient } from "../src/docker.ts";
@@ -81,12 +82,32 @@ describe("Dockyard HQ dual-viewport E2E", () => {
         () => document.documentElement.scrollWidth <= window.innerWidth,
       );
       expect(deskOverflowSetup).toBe(true);
+      expect(await page.getByText("Local (*.localhost)").count()).toBe(0);
+      await page.getByRole("button", { name: "Provision & Open HQ" }).waitFor();
 
-      // 1-click Local setup
-      await page.getByRole("button", { name: "Enter Local HQ" }).click();
+      // Opt into local mode for this automated UI fixture, then reload into HQ Board.
+      const prevAllow = process.env.DOCKYARD_ALLOW_LOCAL_MODE;
+      process.env.DOCKYARD_ALLOW_LOCAL_MODE = "true";
+      try {
+        const res = await fetch(`${baseUrl}/api/setup`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "local" }),
+        });
+        expect(res.status).toBe(202);
+        const { job } = (await res.json()) as { job: string };
+        await waitForJob(job, "/api/setup", async (u) => {
+          const r = await fetch(`${baseUrl}${u}`);
+          return (await r.json()) as { state: string; error?: string; value?: unknown };
+        });
+      } finally {
+        if (prevAllow === undefined) delete process.env.DOCKYARD_ALLOW_LOCAL_MODE;
+        else process.env.DOCKYARD_ALLOW_LOCAL_MODE = prevAllow;
+      }
+
+      await page.reload({ waitUntil: "networkidle" });
       await page.getByText("Factory Board").waitFor();
 
-      await page.getByRole("button", { name: "Done" }).click();
       expect(
         await page.evaluate(
           () => document.doctype?.name === "html" && document.styleSheets.length > 0,
@@ -157,6 +178,8 @@ describe("Dockyard HQ dual-viewport E2E", () => {
 
       await mob.getByRole("button", { name: "Settings" }).click();
       await mob.getByText("Pentest LLM (OpenAI-Compatible)").waitFor();
+      await mob.getByText("Cloudflare Integration").waitFor();
+      await mob.getByRole("button", { name: "Re-sync Tunnel & Access" }).waitFor();
       await mob.screenshot({
         path: path.join(ARTIFACT_DIR, "mobile-settings.png"),
         fullPage: true,
@@ -226,12 +249,16 @@ describe("Dockyard HQ dual-viewport E2E", () => {
       page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
 
       await page.goto(liveUrl, { waitUntil: "networkidle" });
-      await page.getByRole("button", { name: "Live Domain" }).click();
+      const cfLink = await page
+        .getByRole("link", { name: /Create scoped token/ })
+        .getAttribute("href");
+      expect(cfLink).toContain("dash.cloudflare.com/profile/api-tokens");
+      expect(decodeURIComponent(cfLink ?? "")).toContain('"key":"access_acct","type":"read"');
       await page.getByPlaceholder("yourdomain.dev").fill("example.dev");
       await page.getByPlaceholder("you@example.com").fill("owner@example.dev");
       await page.getByPlaceholder("ghp_... or github_pat_...").fill("ghp_test_token_123456");
       await page.getByPlaceholder("Cloudflare bearer token").fill("cf_test_token_123456");
-      await page.getByRole("button", { name: "Provision Tunnel & Open HQ" }).click();
+      await page.getByRole("button", { name: "Provision & Open HQ" }).click();
 
       // Must show Live Handoff screen with credentials & HQ link (NOT fail with 401).
       await page.getByText("Save credentials & open Live HQ").waitFor();

@@ -105,6 +105,8 @@ export const api = {
       "/api/settings",
       body,
     ),
+  resyncCloudflare: () =>
+    request<{ ok: boolean; appsSynced: number }>("POST", "/api/settings/resync-cloudflare"),
   repos: () =>
     request<{ repos: Array<{ fullName: string; defaultBranch: string; private: boolean }> }>(
       "GET",
