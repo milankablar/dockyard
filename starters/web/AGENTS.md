@@ -13,6 +13,7 @@ This repository uses the **Dockyard `web` starter** (Vite + TypeScript + non-roo
 ## Contract Rules
 
 - Keep `app.yaml` (`schema: 1`) valid (`runtime.port: 8080`, `runtime.healthcheck: /healthz`).
+- Tag the GitHub repo with topic `dockyard` (`gh repo edit --add-topic dockyard`) to enable Dockyard Auto-Sync (registers `Private`, auto-wires webhooks, and auto-deploys; deleting in HQ strips the topic).
 - Keep `Caddyfile` serving `200 {"ok":true,"sha":"..."}` on `/healthz` with `admin off` and `auto_https off`.
 - Never build custom auth or per-app feedback drawers — Cloudflare Access handles access and Dockyard serves `/__dockyard/feedback.js`.
 - Never commit `.env` files, tokens, or secrets.

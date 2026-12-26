@@ -13,6 +13,7 @@ This repository uses the **Dockyard `app` starter** (`Bun.serve` + Hono + React 
 ## Contract Rules
 
 - Keep `app.yaml` (`schema: 1`) valid (`runtime.port: 3000`, `runtime.healthcheck: /healthz`).
+- Tag the GitHub repo with topic `dockyard` (`gh repo edit --add-topic dockyard`) to enable Dockyard Auto-Sync (registers `Private`, auto-wires webhooks, and auto-deploys; deleting in HQ strips the topic).
 - Read authenticated user identity from `X-Dockyard-User-Email` (injected at the edge by Cloudflare Access + Caddy) — never build custom auth or per-app feedback drawers.
 - Keep all browser/build packages (`react`, `vite`, `tailwindcss`, `typescript`, `@biomejs/biome`, Playwright) in `devDependencies`.
 - Store persistent SQLite data under `/data/app.db` with `PRAGMA journal_mode = WAL;` and set `runtime.db: sqlite` in `app.yaml`.
