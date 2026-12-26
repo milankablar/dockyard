@@ -130,15 +130,7 @@ export class DockerClient {
 
   async build(opts: { contextDir: string; tag: string; sha: string }): Promise<string> {
     const res = await this.execCmd(
-      [
-        "build",
-        "--pull",
-        "--build-arg",
-        `SOURCE_COMMIT=${opts.sha}`,
-        "-t",
-        opts.tag,
-        opts.contextDir,
-      ],
+      ["build", "--build-arg", `SOURCE_COMMIT=${opts.sha}`, "-t", opts.tag, opts.contextDir],
       { timeoutMs: 10 * 60 * 1000 },
     );
     if (res.exitCode !== 0) {

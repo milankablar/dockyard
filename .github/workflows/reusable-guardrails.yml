@@ -45,9 +45,22 @@ jobs:
             console.log("app.yaml and Dockerfile contract verified.");
           '
 
+      - name: Cache Bun dependencies (if package.json exists)
+        if: hashFiles('package.json') != ''
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('**/bun.lock', '**/package.json') }}
+          restore-keys: ${{ runner.os }}-bun-
+
       - name: Install dependencies (if package.json exists)
         if: hashFiles('package.json') != ''
-        run: bun install
+        run: |
+          if [ -f bun.lock ]; then
+            bun install --frozen-lockfile
+          else
+            bun install
+          fi
 
       - name: Run Biome lint (if configured)
         if: hashFiles('package.json') != ''
@@ -78,6 +91,17 @@ jobs:
             const pkg = await Bun.file("package.json").json();
             if (pkg.scripts?.test) {
               const p = Bun.spawnSync(["bun", "run", "test"], { stdio: ["inherit", "inherit", "inherit"] });
+              process.exit(p.exitCode);
+            }
+          '
+
+      - name: Run build (if configured)
+        if: hashFiles('package.json') != ''
+        run: |
+          bun -e '
+            const pkg = await Bun.file("package.json").json();
+            if (pkg.scripts?.build) {
+              const p = Bun.spawnSync(["bun", "run", "build"], { stdio: ["inherit", "inherit", "inherit"] });
               process.exit(p.exitCode);
             }
           '

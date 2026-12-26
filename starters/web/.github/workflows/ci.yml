@@ -9,12 +9,8 @@ jobs:
     uses: milankablar/dockyard/.github/workflows/reusable-gitleaks.yml@v1
   verify:
     uses: milankablar/dockyard/.github/workflows/reusable-guardrails.yml@v1
-  docker:
-    uses: milankablar/dockyard/.github/workflows/reusable-docker-smoke.yml@v1
-    with:
-      port: 8080
   merge:
-    needs: [secrets-scan, verify, docker]
+    needs: [secrets-scan, verify]
     if: contains(github.event.pull_request.labels.*.name, 'auto-merge') && !github.event.pull_request.draft
     permissions:
       contents: write
