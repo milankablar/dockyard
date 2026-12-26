@@ -1,6 +1,6 @@
 {
   "name": "dockyard",
-  "version": "2.0.0",
+  "version": "2.1.1",
   "private": true,
   "type": "module",
   "description": "Lean, self-hosted Personal Software Factory \u2014 build, preview, verify, pentest, and ship apps from any Docker host",

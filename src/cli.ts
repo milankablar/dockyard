@@ -2,11 +2,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import pkg from "../package.json";
 import { waitForJob } from "./client-job.ts";
 import { templates } from "./starters.ts" with { type: "macro" };
 import { SlugSchema } from "./types.ts";
 
-const VERSION = "2.0.0";
+const VERSION = pkg.version;
 const CONFIG_PATH = process.env.DOCKYARD_CONFIG ?? path.join(os.homedir(), ".dockyard.json");
 
 interface CliConfig {
