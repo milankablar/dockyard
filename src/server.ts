@@ -25,6 +25,7 @@ import { runPentest } from "./pentest.ts";
 import { generateToken, hashToken, type SecretBox } from "./secrets.ts";
 import { localModeAllowed, provision, resyncCloudflare, SetupSchema } from "./setup.ts";
 import { Ref, Repo } from "./source.ts";
+import { syncGitHubApps } from "./sync.ts";
 import { AccessModeSchema, SlugSchema } from "./types.ts";
 
 export interface ServerDeps {
@@ -491,6 +492,8 @@ export function createServer(deps: ServerDeps): Hono {
     );
   });
 
+  api.post("/apps/sync", async (c) => c.json(await syncGitHubApps(deps)));
+
   api.post("/apps/:slug/webhook", async (c) => {
     const item = deps.store.getApp(c.req.param("slug"));
     if (!item) return c.json({ error: "Not found" }, 404);
@@ -594,6 +597,12 @@ export function createServer(deps: ServerDeps): Hono {
     return c.json(
       jobs.start(async () => {
         await deleteApp(deps, item.slug);
+        const cfg = deps.store.getConfig();
+        if (cfg.githubTokenEnc) {
+          await deps.github
+            .removeTopic(deps.secrets.decrypt(cfg.githubTokenEnc), item.repo, "dockyard")
+            .catch(() => {});
+        }
         return { ok: true };
       }),
       202,

@@ -25,6 +25,10 @@ Point a GitHub repository (or organization) webhook to:
 
 Merges to an app's default branch trigger a zero-downtime swap; open/updated PRs spin up auto-sleeping preview containers (`<branch>--<slug>.<yourdomain>`).
 
+### GitHub Auto-Sync (`dockyard` topic)
+
+Tag any owned repository containing a root `app.yaml` (`schema: 1`) with the **`dockyard`** GitHub topic and Dockyard auto-discovers it every 2 minutes (or on demand via **Sync GitHub** in HQ), registers it fail-closed as `private`, wires its webhook, and deploys immediately unless `env.required` secrets are pending. Deleting an app in HQ removes the `dockyard` topic so it is not re-added.
+
 ## How It Works (Native Primitives, Zero Bloat)
 
 | Concern                | Native Primitive                                                                                                                                                                                          | Where It Runs                                                                                 |

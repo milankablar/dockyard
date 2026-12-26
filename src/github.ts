@@ -182,4 +182,50 @@ export class GitHubClient {
     });
     return { created: true, id: created.id };
   }
+
+  async listDockyardRepos(token: string) {
+    const octokit = this.client(token);
+    const repos = await octokit.paginate(octokit.rest.repos.listForAuthenticatedUser, {
+      affiliation: "owner",
+      per_page: 100,
+    });
+    return repos
+      .filter(
+        (r) =>
+          !r.fork && !r.archived && (r.topics ?? []).some((t) => t.toLowerCase() === "dockyard"),
+      )
+      .map((r) => ({ fullName: r.full_name, defaultBranch: r.default_branch, private: r.private }));
+  }
+
+  async getFileText(
+    token: string,
+    repo: string,
+    filePath: string,
+    ref?: string,
+  ): Promise<string | null> {
+    const { owner, name } = parseRepoFullName(repo);
+    try {
+      const { data } = await this.client(token).rest.repos.getContent({
+        owner,
+        repo: name,
+        path: filePath,
+        ref,
+      });
+      return !Array.isArray(data) && "content" in data && data.type === "file"
+        ? Buffer.from(data.content, "base64").toString("utf8")
+        : null;
+    } catch (err) {
+      if (typeof err === "object" && err && "status" in err && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  async removeTopic(token: string, repo: string, topic: string): Promise<void> {
+    const { owner, name } = parseRepoFullName(repo);
+    const octokit = this.client(token);
+    const { data } = await octokit.rest.repos.getAllTopics({ owner, repo: name });
+    const next = data.names.filter((t) => t.toLowerCase() !== topic.toLowerCase());
+    if (next.length !== data.names.length)
+      await octokit.rest.repos.replaceAllTopics({ owner, repo: name, names: next });
+  }
 }

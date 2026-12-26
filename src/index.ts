@@ -13,6 +13,7 @@ import { DockerClient } from "./docker.ts";
 import { GitHubClient } from "./github.ts";
 import { SecretBox } from "./secrets.ts";
 import { createServer } from "./server.ts";
+import { syncGitHubApps } from "./sync.ts";
 
 const port = Number(process.env.PORT ?? "3000");
 const hostname = process.env.DOCKYARD_HOST ?? "127.0.0.1";
@@ -88,6 +89,17 @@ setInterval(
   },
   24 * 60 * 60 * 1000,
 );
+const runAutoSync = () => {
+  const cfg = store.getConfig();
+  if (cfg.mode === "unconfigured" || !cfg.githubTokenEnc) return;
+  void syncGitHubApps({ ...deployCtx, github })
+    .then((r) => {
+      if (r.added.length) console.log(`GitHub auto-sync added: ${r.added.join(", ")}`);
+    })
+    .catch((e) => console.warn("GitHub auto-sync failed:", e instanceof Error ? e.message : e));
+};
+setTimeout(runAutoSync, 10_000);
+setInterval(runAutoSync, 120_000);
 Bun.serve({
   port,
   hostname,
