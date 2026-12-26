@@ -4,9 +4,10 @@ Dockyard v2 is intentionally lean (~2,850 LOC backend/CLI + ~1,600 LOC HQ UI, si
 
 ## Layout
 
-- `src/types.ts`, `src/db.ts`, `src/secrets.ts`, `src/app-yaml.ts`, `src/auth.ts` — schemas, `bun:sqlite`, AES-256-GCM secrets, `jose` CF Access JWT auth
-- `src/docker.ts`, `src/caddy.ts`, `src/cloudflare.ts`, `src/github.ts` — thin wrappers over `docker` CLI, Caddyfile Admin API, Cloudflare REST, and `octokit`
-- `src/deploy.ts`, `src/pentest.ts`, `src/feedback.ts`, `src/server.ts`, `src/index.ts`, `src/cli.ts` — deploy/preview engine, isolated Kali+OpenAI pentester, feedback widget, Hono API, CLI
+- `src/types.ts`, `src/db.ts`, `src/secrets.ts`, `src/app-yaml.ts`, `src/auth.ts`, `src/locks.ts`, `src/jobs.ts` — schemas, `bun:sqlite`, AES-256-GCM secrets, `jose` CF Access JWT auth, per-key locks, async job queue
+- `src/docker.ts`, `src/caddy.ts`, `src/cloudflare.ts`, `src/github.ts`, `src/source.ts` — thin wrappers over `docker` CLI, Caddyfile Admin API, Cloudflare REST, `octokit`, and shallow `git` fetches
+- `src/deploy.ts`, `src/setup.ts`, `src/sync.ts`, `src/events.ts`, `src/pentest.ts`, `src/feedback.ts`, `src/server.ts`, `src/index.ts` — deploy/preview engine, live setup & CF re-sync, GitHub topic auto-sync, webhook delivery, isolated Kali+OpenAI pentester, feedback widget, Hono API
+- `src/cli.ts`, `src/starters.ts`, `src/client-job.ts` — standalone CLI, compile-time starter templates macro, and CLI async job poller
 - `web/` — single-bundle React 19 + Tailwind CSS v4 HQ UI
 - `deploy/` — `Dockerfile`, `Dockerfile.scanner`, `compose.yaml`, `install.sh`
 - `starters/` — minimal `web/` and `app/` starters

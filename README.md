@@ -23,7 +23,7 @@ Point a GitHub repository (or organization) webhook to:
 - **Secret:** the webhook secret shown after setup
 - **Events:** `Pushes` + `Pull requests`
 
-Merges to an app's default branch trigger a zero-downtime swap; open/updated PRs spin up auto-sleeping preview containers (`<branch>--<slug>.<yourdomain>`).
+Merges to an app's default branch trigger a zero-downtime swap; open/updated PRs spin up auto-sleeping preview containers (`pr-N--<slug>.<yourdomain>`; manual `dockyard preview` uses `<branch>--<slug>.<yourdomain>`).
 
 ### GitHub Auto-Sync (`dockyard` topic)
 
@@ -31,14 +31,14 @@ Tag any owned repository containing a root `app.yaml` (`schema: 1`) with the **`
 
 ## How It Works (Native Primitives, Zero Bloat)
 
-| Concern                | Native Primitive                                                                                                                                                                                          | Where It Runs                                                                                 |
-| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| **Queue & State**      | **GitHub Issues + Labels** (`feedback`, `scope`, `build`, `auto-ship` -> `working`, `needs-input`, `pr-open`) + `/__dockyard/feedback.js`                                                                 | **GitHub** (source of truth) · **Dockyard** (writes issues, reads pulse)                      |
-| **Build & Verify**     | Coding agent worktrees + deterministic CI (`gitleaks`, lint/types/tests, `docker build`) + Playwright                                                                                                     | **Local dev box** (AI build + interactive QA) · **GitHub Actions CI** (clean-room merge gate) |
-| **Hosting & Previews** | **`docker` CLI** + generated **`Caddyfile`** (`caddy:2-alpine`) + **`cloudflared`**                                                                                                                       | **Dockyard Server** (zero open host ports, isolated per-app networks, non-root containers)    |
-| **Access & Secrets**   | **Cloudflare Access** (`Private` / `Email allow-list` / `Public`, verified with `jose`) + AES-256-GCM write-only env store                                                                                | **Dockyard Server + Cloudflare Edge**                                                         |
-| **Pentest**            | Isolated `--internal` Docker network + throwaway app copy + ephemeral scanner (`deploy/Dockerfile.scanner` with `nuclei`, `ffuf`, `nmap`, `curl`) + any **OpenAI-compatible LLM** (e.g. Qwen4 uncensored) | **Dockyard Server** -> files Issues in **GitHub**                                             |
-| **Control Panel**      | Single **Bun + Hono + `bun:sqlite`** server + React/Tailwind HQ UI                                                                                                                                        | **Dockyard Server** (`hq.<domain>`)                                                           |
+| Concern                | Native Primitive                                                                                                                                                                                          | Where It Runs                                                                                                                                  |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Queue & State**      | **GitHub Issues + Labels** (`feedback`, `scope`, `build`, `auto-ship` -> `working`, `needs-input`, `pr-open`) + `/__dockyard/feedback.js`                                                                 | **GitHub** (source of truth) · **Dockyard** (writes issues, reads pulse)                                                                       |
+| **Build & Verify**     | Coding agent worktrees + fast static starter CI (`reusable-gitleaks`, `reusable-guardrails`, `reusable-auto-merge`) + Playwright                                                                          | **Local dev box** (AI build + interactive QA) · **GitHub Actions CI** (fast static merge gate) · **Dockyard Server** (cached container builds) |
+| **Hosting & Previews** | **`docker` CLI** + generated **`Caddyfile`** (`caddy:2-alpine`) + **`cloudflared`**                                                                                                                       | **Dockyard Server** (zero open host ports, isolated per-app networks, non-root containers)                                                     |
+| **Access & Secrets**   | **Cloudflare Access** (`Private` / `Email allow-list` / `Public`, verified with `jose`) + AES-256-GCM write-only env store                                                                                | **Dockyard Server + Cloudflare Edge**                                                                                                          |
+| **Pentest**            | Isolated `--internal` Docker network + throwaway app copy + ephemeral scanner (`deploy/Dockerfile.scanner` with `nuclei`, `ffuf`, `nmap`, `curl`) + any **OpenAI-compatible LLM** (e.g. Qwen4 uncensored) | **Dockyard Server** -> files Issues in **GitHub**                                                                                              |
+| **Control Panel**      | Single **Bun + Hono + `bun:sqlite`** server + React/Tailwind HQ UI                                                                                                                                        | **Dockyard Server** (`hq.<domain>`)                                                                                                            |
 
 ## App Contract (`app.yaml`)
 
@@ -50,8 +50,11 @@ runtime:
   healthcheck: /healthz
   db: sqlite # none | sqlite (mounts /data)
   memory: 512m
+env:
+  required: [] # e.g. [OPENAI_API_KEY] (must be set in HQ before prod deploy)
 access:
   default: private # private | allowlist | public
+  public_paths: [] # optional public route exceptions (e.g. [/api/public/*])
 feedback: true # serves same-origin /__dockyard/feedback.js
 ```
 
@@ -60,10 +63,11 @@ feedback: true # serves same-origin /__dockyard/feedback.js
 ```bash
 bun run build:cli
 ./dist/dockyard init https://hq.yourdomain.dev <api-token>
-./dist/dockyard new my-app --app
+./dist/dockyard new my-app --app --db # or --web for static sites (--db adds SQLite)
 ./dist/dockyard status
 ./dist/dockyard deploy my-app
 ./dist/dockyard preview my-app feat-branch
+./dist/dockyard backup my-app -o my-app-backup.tar
 ./dist/dockyard pentest my-app
 ./dist/dockyard logs my-app
 ./dist/dockyard rollback my-app
