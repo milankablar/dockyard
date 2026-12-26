@@ -190,6 +190,33 @@ describe("Caddyfile generator", () => {
     expect(matches).toHaveLength(1);
     store.close();
   });
+
+  test("retains http://hq.localhost:8080 in live mode and deduplicates localhost domain", () => {
+    const store = new Store(":memory:");
+    store.saveConfig({ mode: "live", domain: "example.dev", ownerEmail: "me@example.dev" });
+    const liveCaddyfile = buildCaddyfile({
+      config: store.getConfig(),
+      apps: [],
+      previews: [],
+      dockyardUpstream: "dockyard:3000",
+    });
+    expect(liveCaddyfile).toContain(
+      "http://hq.example.dev:8080, http://hq.localhost:8080, http://localhost:8080, http://127.0.0.1:8080 {",
+    );
+
+    store.saveConfig({ mode: "local", domain: "localhost", ownerEmail: "local@localhost" });
+    const localCaddyfile = buildCaddyfile({
+      config: store.getConfig(),
+      apps: [],
+      previews: [],
+      dockyardUpstream: "dockyard:3000",
+    });
+    expect(localCaddyfile).toContain(
+      "http://hq.localhost:8080, http://localhost:8080, http://127.0.0.1:8080 {",
+    );
+    expect(localCaddyfile.match(/http:\/\/hq\.localhost:8080/g)).toHaveLength(1);
+    store.close();
+  });
 });
 
 describe("CloudflareClient Access policies", () => {

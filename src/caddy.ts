@@ -34,7 +34,8 @@ export function buildCaddyfile(input: CaddySyncInput): string {
   const { config, apps, previews, dockyardUpstream } = input;
   const domain = config.domain || "localhost";
   const hqHost = `hq.${domain}`;
-  const seenHosts = new Set<string>([hqHost, "localhost", "127.0.0.1"]);
+  const hqHosts = Array.from(new Set([hqHost, "hq.localhost", "localhost", "127.0.0.1"]));
+  const seenHosts = new Set<string>(hqHosts);
 
   const blocks: string[] = [
     `{
@@ -42,7 +43,7 @@ export function buildCaddyfile(input: CaddySyncInput): string {
   ${input.bind ? `default_bind ${input.bind}` : ""}
   admin unix//run/caddy/admin.sock
 }`,
-    `http://${hqHost}:8080, http://localhost:8080, http://127.0.0.1:8080 {
+    `${hqHosts.map((host) => `http://${host}:8080`).join(", ")} {
   reverse_proxy ${dockyardUpstream} {
     header_up -X-Dockyard-App-Slug
     header_up -X-Dockyard-User-Email
