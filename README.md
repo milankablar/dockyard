@@ -10,10 +10,9 @@ cd dockyard
 ./deploy/install.sh
 ```
 
-Open **`http://hq.localhost:8080`** and choose:
+Open **`http://hq.localhost:8080`** (or forward port `8080` over SSH to your host) and complete the 4-field live setup:
 
-- **Local (`*.localhost`)**: 1-click instant HQ.
-- **Live Domain (`*.yourdomain.dev`)**: paste a GitHub PAT + scoped Cloudflare API token -> Dockyard provisions your Cloudflare Tunnel, wildcard DNS, and Cloudflare Access gate automatically, then prints your one-time CLI API token and GitHub webhook secret.
+- **Root Domain**, **Owner Email**, **GitHub Token (PAT)**, and a **5-scope Cloudflare API Token** (one-click pre-filled link in the form) -> Dockyard provisions your Cloudflare Tunnel, wildcard DNS, and Cloudflare Access gate automatically, then hands off to **`https://hq.<yourdomain>`** with your one-time CLI API token and GitHub webhook secret.
 
 ### Automatic Deploys & PR Previews (GitHub Webhook)
 

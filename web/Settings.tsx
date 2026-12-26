@@ -1,6 +1,6 @@
 import { type FormEvent, useState } from "react";
 import { api, type StatusResponse } from "./api.ts";
-import { Field, INPUT_CLS, type Notify } from "./components.tsx";
+import { CfTokenField, Field, INPUT_CLS, type Notify } from "./components.tsx";
 
 export function SettingsView(props: {
   status: StatusResponse;
@@ -13,7 +13,9 @@ export function SettingsView(props: {
   const [image, setImage] = useState(props.status.pentest.image);
   const [apiKey, setApiKey] = useState("");
   const [githubToken, setGithubToken] = useState("");
+  const [cfToken, setCfToken] = useState("");
   const [saving, setSaving] = useState(false);
+  const [resyncing, setResyncing] = useState(false);
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
@@ -25,15 +27,33 @@ export function SettingsView(props: {
         pentestImage: image,
         pentestApiKey: apiKey || undefined,
         githubToken: githubToken || undefined,
+        cfToken: cfToken || undefined,
       });
       setApiKey("");
       setGithubToken("");
+      setCfToken("");
       props.notify("ok", "Settings saved");
       props.onSaved();
     } catch (err) {
       props.notify("err", err instanceof Error ? err.message : "Failed to save settings");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const resync = async () => {
+    setResyncing(true);
+    try {
+      const res = await api.resyncCloudflare();
+      props.notify(
+        "ok",
+        `Cloudflare Tunnel & Access re-synced (${res.appsSynced} ${res.appsSynced === 1 ? "app" : "apps"})`,
+      );
+      props.onSaved();
+    } catch (err) {
+      props.notify("err", err instanceof Error ? err.message : "Cloudflare re-sync failed");
+    } finally {
+      setResyncing(false);
     }
   };
 
@@ -117,6 +137,31 @@ export function SettingsView(props: {
               className={INPUT_CLS}
             />
           </Field>
+        </div>
+
+        <div className="pt-3 border-t border-zinc-800 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-semibold text-white">Cloudflare Integration</h2>
+              <p className="text-xs text-zinc-400">
+                Domain: <span className="font-mono text-zinc-300">{props.status.domain}</span>
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={resyncing || props.status.mode !== "live" || !props.status.hasCloudflare}
+              onClick={() => void resync()}
+              className="min-h-11 px-3.5 rounded-lg border border-zinc-800 bg-zinc-950 hover:bg-zinc-800 disabled:opacity-50 text-sm text-zinc-200 cursor-pointer"
+            >
+              {resyncing ? "Re-syncing…" : "Re-sync Tunnel & Access"}
+            </button>
+          </div>
+          <CfTokenField
+            label={`Cloudflare API Token ${props.status.hasCloudflare ? "(connected)" : "(not connected)"}`}
+            value={cfToken}
+            onChange={setCfToken}
+            placeholder="Paste new token to update"
+          />
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2">

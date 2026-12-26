@@ -1561,4 +1561,258 @@ access:
     ).toEqual([{ severity: "high", title: "dup", summary: "b", repro: "b", fix: "b" }]);
     store.close();
   });
+
+  test("POST /api/setup gates local mode behind DOCKYARD_ALLOW_LOCAL_MODE=true", async () => {
+    const dir = makeTmpDir();
+    const store = new Store(":memory:");
+    const secrets = new SecretBox(dir);
+    const caddy = new CaddyClient("/nonexistent.sock");
+    caddy.apply = async () => {};
+    const server = createServer({
+      store,
+      secrets,
+      docker: new DockerClient(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+      caddy,
+      cloudflare: new CloudflareClient(),
+      github: new GitHubClient(),
+      webDistDir: dir,
+      commitSha: "sha",
+      caddyContainer: "dockyard-caddy",
+      dockyardUpstream: "dockyard:3000",
+      controlNetwork: "dockyard_control",
+      dataVolumePrefix: "dockyard",
+    });
+
+    const prev = process.env.DOCKYARD_ALLOW_LOCAL_MODE;
+    delete process.env.DOCKYARD_ALLOW_LOCAL_MODE;
+    try {
+      const blocked = await server.request("/api/setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "local" }),
+      });
+      expect(blocked.status).toBe(403);
+      expect(store.getConfig().mode).toBe("unconfigured");
+
+      process.env.DOCKYARD_ALLOW_LOCAL_MODE = "true";
+      const allowed = await server.request("/api/setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "local" }),
+      });
+      expect(allowed.status).toBe(202);
+      const { job } = (await allowed.json()) as { job: string };
+      await Bun.sleep(10);
+      const done = (await (await server.request(`/api/setup/jobs/${job}`)).json()) as {
+        state: string;
+        value?: { mode: string };
+      };
+      expect(done.state).toBe("done");
+      expect(done.value?.mode).toBe("local");
+      expect(store.getConfig().mode).toBe("local");
+    } finally {
+      if (prev === undefined) delete process.env.DOCKYARD_ALLOW_LOCAL_MODE;
+      else process.env.DOCKYARD_ALLOW_LOCAL_MODE = prev;
+      store.close();
+    }
+  });
+
+  test("PUT /api/settings validates and rotates cfToken without corrupting existing token on failure", async () => {
+    const dir = makeTmpDir();
+    const store = new Store(":memory:");
+    const secrets = new SecretBox(dir);
+    const apiToken = generateToken("dy");
+    const origEnc = secrets.encrypt("cf_original_token");
+    store.saveConfig({
+      mode: "live",
+      domain: "example.dev",
+      ownerEmail: "owner@example.dev",
+      apiTokenHash: hashToken(apiToken),
+      cfTokenEnc: origEnc,
+      cfAccountId: "acc-1",
+      cfZoneId: "zone-1",
+      cfTeamDomain: "team.cloudflareaccess.com",
+    });
+
+    const cf = new CloudflareClient();
+    cf.resolveZone = async (tok) => {
+      if (tok === "cf_invalid_token") throw new Error("Invalid API Token");
+      if (tok === "cf_wrong_zone") return { accountId: "acc-1", zoneId: "zone-other" };
+      return { accountId: "acc-1", zoneId: "zone-1" };
+    };
+    cf.getTeamDomain = async (tok) => {
+      if (tok === "cf_no_access_scope") throw new Error("Missing Access Organizations Read");
+      return "team.cloudflareaccess.com";
+    };
+
+    const server = createServer({
+      store,
+      secrets,
+      docker: new DockerClient(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+      caddy: new CaddyClient("/nonexistent.sock"),
+      cloudflare: cf,
+      github: new GitHubClient(),
+      webDistDir: dir,
+      commitSha: "sha",
+      caddyContainer: "dockyard-caddy",
+      dockyardUpstream: "dockyard:3000",
+      controlNetwork: "dockyard_control",
+      dataVolumePrefix: "dockyard",
+    });
+    const headers = { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" };
+
+    // Invalid token rejected, original cfTokenEnc untouched.
+    const rBad = await server.request("/api/settings", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ cfToken: "cf_invalid_token" }),
+    });
+    expect(rBad.status).toBe(500);
+    expect(store.getConfig().cfTokenEnc).toBe(origEnc);
+
+    // Wrong zone rejected with 400, original cfTokenEnc untouched.
+    const rWrongZone = await server.request("/api/settings", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ cfToken: "cf_wrong_zone" }),
+    });
+    expect(rWrongZone.status).toBe(400);
+    expect(store.getConfig().cfTokenEnc).toBe(origEnc);
+
+    // Missing Access Organizations Read scope rejected, original cfTokenEnc untouched.
+    const rNoScope = await server.request("/api/settings", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ cfToken: "cf_no_access_scope" }),
+    });
+    expect(rNoScope.status).toBe(500);
+    expect(store.getConfig().cfTokenEnc).toBe(origEnc);
+
+    // Valid token rotates cfTokenEnc cleanly.
+    const rOk = await server.request("/api/settings", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ cfToken: "cf_rotated_token_123" }),
+    });
+    expect(rOk.status).toBe(200);
+    const updatedEnc = store.getConfig().cfTokenEnc;
+    expect(updatedEnc).toBeDefined();
+    expect(secrets.decrypt(updatedEnc ?? "")).toBe("cf_rotated_token_123");
+    store.close();
+  });
+
+  test("POST /api/settings/resync-cloudflare re-syncs HQ, wildcard, webhook, tunnel, cloudflared, apps, and Caddy", async () => {
+    const dir = makeTmpDir();
+    const store = new Store(":memory:");
+    const secrets = new SecretBox(dir);
+    const apiToken = generateToken("dy");
+    store.saveConfig({
+      mode: "live",
+      domain: "example.dev",
+      ownerEmail: "owner@example.dev",
+      apiTokenHash: hashToken(apiToken),
+      cfTokenEnc: secrets.encrypt("cf_live_token"),
+      cfAccountId: "acc-1",
+      cfZoneId: "zone-1",
+      cfTeamDomain: "team.cloudflareaccess.com",
+      cfTunnelId: "tun-1",
+      cfHqAccessAppId: "hq-app",
+      cfWildcardAccessAppId: "wc-app",
+    });
+    store.upsertApp({
+      slug: "notes",
+      repo: "me/notes",
+      branch: "main",
+      port: 3000,
+      healthcheck: "/healthz",
+      dbMode: "none",
+      memory: "512m",
+      accessMode: "private",
+      allowlistEmails: [],
+      publicPaths: ["/api/public/*"],
+      feedbackEnabled: true,
+      activeSha: "a".repeat(40),
+      activeContainer: "c1",
+      status: "running",
+      cfAccessAppId: "notes-app",
+      envEnc: {},
+    });
+
+    const syncedHosts: string[] = [];
+    let tunnelSynced = false;
+    let publicPathsSynced = false;
+    let cloudflaredChecked = false;
+    let caddySynced = false;
+
+    const cf = new CloudflareClient();
+    cf.syncAccessApp = async (_ctx, opts) => {
+      syncedHosts.push(opts.hostname);
+      return {
+        appId: opts.existingAppId ?? `app-${syncedHosts.length}`,
+        aud: `aud-${opts.hostname}`,
+      };
+    };
+    cf.syncPublicPathApps = async () => {
+      publicPathsSynced = true;
+    };
+    cf.ensureTunnel = async () => {
+      tunnelSynced = true;
+      return { tunnelId: "tun-1", tunnelToken: "tun-tok-1" };
+    };
+
+    const docker = new DockerClient(async (args) => {
+      if (args[0] === "inspect" && args[3] === "dockyard-cloudflared") {
+        cloudflaredChecked = true;
+        return { exitCode: 0, stdout: "true\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+    const caddy = new CaddyClient("/nonexistent.sock");
+    caddy.apply = async () => {
+      caddySynced = true;
+    };
+
+    const server = createServer({
+      store,
+      secrets,
+      docker,
+      caddy,
+      cloudflare: cf,
+      github: new GitHubClient(),
+      webDistDir: dir,
+      commitSha: "sha",
+      caddyContainer: "dockyard-caddy",
+      dockyardUpstream: "dockyard:3000",
+      controlNetwork: "dockyard_control",
+      dataVolumePrefix: "dockyard",
+    });
+    const headers = { Authorization: `Bearer ${apiToken}` };
+
+    const res = await server.request("/api/settings/resync-cloudflare", {
+      method: "POST",
+      headers,
+    });
+    expect(res.status).toBe(202);
+    const { job } = (await res.json()) as { job: string };
+    await Bun.sleep(15);
+    const jobRes = (await (await server.request(`/api/jobs/${job}`, { headers })).json()) as {
+      state: string;
+      value?: { ok: boolean; appsSynced: number };
+    };
+    expect(jobRes.state).toBe("done");
+    expect(jobRes.value).toEqual({ ok: true, appsSynced: 1 });
+    expect(syncedHosts).toEqual([
+      "hq.example.dev",
+      "*.example.dev",
+      "hq.example.dev/api/webhooks/github",
+      "notes.example.dev",
+    ]);
+    expect(tunnelSynced).toBe(true);
+    expect(publicPathsSynced).toBe(true);
+    expect(cloudflaredChecked).toBe(true);
+    expect(caddySynced).toBe(true);
+    expect(store.getApp("notes")?.audience).toBe("aud-notes.example.dev");
+    expect(store.getConfig().cfHqAud).toBe("aud-hq.example.dev");
+    store.close();
+  });
 });

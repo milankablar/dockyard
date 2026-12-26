@@ -23,7 +23,7 @@ import { type GitHubClient, verifyWebhookSignature } from "./github.ts";
 import { Jobs } from "./jobs.ts";
 import { runPentest } from "./pentest.ts";
 import { generateToken, hashToken, type SecretBox } from "./secrets.ts";
-import { provision, SetupSchema } from "./setup.ts";
+import { localModeAllowed, provision, resyncCloudflare, SetupSchema } from "./setup.ts";
 import { Ref, Repo } from "./source.ts";
 import { AccessModeSchema, SlugSchema } from "./types.ts";
 
@@ -320,6 +320,8 @@ export function createServer(deps: ServerDeps): Hono {
   api.post("/setup", async (c) => {
     const parsed = SetupSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+    if (parsed.data.mode === "local" && !localModeAllowed())
+      return c.json({ error: "Local mode is disabled" }, 403);
 
     if (configuring) return c.json({ error: "Setup in progress" }, 409);
     configuring = true;
@@ -343,11 +345,11 @@ export function createServer(deps: ServerDeps): Hono {
     const body = z
       .object({
         githubToken: z.string().optional(),
+        cfToken: z.string().optional(),
         pentestBaseUrl: z.string().optional(),
         pentestModel: z.string().optional(),
         pentestApiKey: z.string().optional(),
         pentestImage: z.string().optional(),
-
         rotateApiToken: z.boolean().optional(),
         rotateWebhookSecret: z.boolean().optional(),
       })
@@ -361,6 +363,27 @@ export function createServer(deps: ServerDeps): Hono {
     if (body.data.githubToken?.trim()) {
       await deps.github.verifyToken(body.data.githubToken.trim());
       patch.githubTokenEnc = deps.secrets.encrypt(body.data.githubToken.trim());
+    }
+    if (body.data.cfToken?.trim()) {
+      const cfg = deps.store.getConfig();
+      if (cfg.mode !== "live")
+        return c.json({ error: "Cloudflare settings require Live mode" }, 400);
+      const cfToken = body.data.cfToken.trim();
+      const { accountId, zoneId } = await deps.cloudflare.resolveZone(cfToken, cfg.domain);
+      if (
+        (cfg.cfAccountId && accountId !== cfg.cfAccountId) ||
+        (cfg.cfZoneId && zoneId !== cfg.cfZoneId)
+      ) {
+        return c.json(
+          { error: `Cloudflare token does not match configured zone for "${cfg.domain}"` },
+          400,
+        );
+      }
+      const teamDomain = await deps.cloudflare.getTeamDomain(cfToken, accountId);
+      patch.cfTokenEnc = deps.secrets.encrypt(cfToken);
+      if (!cfg.cfAccountId) patch.cfAccountId = accountId;
+      if (!cfg.cfZoneId) patch.cfZoneId = zoneId;
+      if (!cfg.cfTeamDomain) patch.cfTeamDomain = teamDomain;
     }
     if (body.data.pentestBaseUrl !== undefined)
       patch.pentestBaseUrl = body.data.pentestBaseUrl.trim();
@@ -380,6 +403,16 @@ export function createServer(deps: ServerDeps): Hono {
 
     deps.store.saveConfig(patch);
     return c.json({ ok: true, apiToken: newApiToken, webhookSecret: newWebhookSecret });
+  });
+
+  api.post("/settings/resync-cloudflare", (c) => {
+    const cfg = deps.store.getConfig();
+    if (cfg.mode !== "live") return c.json({ error: "Cloudflare re-sync requires Live mode" }, 400);
+    if (!cfg.cfTokenEnc) return c.json({ error: "Cloudflare token not configured" }, 400);
+    return c.json(
+      jobs.start(() => resyncCloudflare(deps)),
+      202,
+    );
   });
 
   api.get("/github/repos", async (c) => {

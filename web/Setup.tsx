@@ -1,6 +1,6 @@
 import { type FormEvent, useState } from "react";
 import { api } from "./api.ts";
-import { Field, INPUT_CLS, type Notify } from "./components.tsx";
+import { CfTokenField, Field, INPUT_CLS, type Notify } from "./components.tsx";
 
 export function LiveHandoffView(props: {
   handoff: { hqUrl: string; webhookUrl: string; apiToken: string; webhookSecret: string };
@@ -62,9 +62,8 @@ export function SetupView(props: {
   }) => void;
   notify: Notify;
 }) {
-  const [mode, setMode] = useState<"local" | "live">("local");
   const [domain, setDomain] = useState("");
-  const [ownerEmail, setOwnerEmail] = useState("local@localhost");
+  const [ownerEmail, setOwnerEmail] = useState("");
   const [githubToken, setGithubToken] = useState("");
   const [cfToken, setCfToken] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -75,12 +74,7 @@ export function SetupView(props: {
     setSubmitting(true);
     setError(null);
     try {
-      const res = await api.setup(
-        mode === "local"
-          ? { mode: "local", ownerEmail: ownerEmail || "local@localhost", githubToken }
-          : { mode: "live", domain, ownerEmail, githubToken, cfToken },
-      );
-      props.onComplete(res);
+      props.onComplete(await api.setup({ mode: "live", domain, ownerEmail, githubToken, cfToken }));
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Setup failed";
       setError(msg);
@@ -102,33 +96,8 @@ export function SetupView(props: {
             Start your software factory
           </h1>
           <p className="text-sm text-zinc-400">
-            Run locally in 1 click or connect GitHub + Cloudflare for live domains and Access
-            allow-lists.
+            Connect GitHub and Cloudflare to provision your Tunnel, wildcard DNS, and Access gate.
           </p>
-        </div>
-
-        <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-zinc-950 border border-zinc-800">
-          <button
-            type="button"
-            onClick={() => setMode("local")}
-            className={`min-h-11 rounded-lg text-sm font-medium transition cursor-pointer ${
-              mode === "local" ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            Local (*.localhost)
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode("live");
-              if (ownerEmail === "local@localhost") setOwnerEmail("");
-            }}
-            className={`min-h-11 rounded-lg text-sm font-medium transition cursor-pointer ${
-              mode === "live" ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            Live Domain
-          </button>
         </div>
 
         {error && (
@@ -138,36 +107,37 @@ export function SetupView(props: {
         )}
 
         <form onSubmit={submit} className="space-y-4">
-          {mode === "live" && (
-            <>
-              <Field label="Root Domain" hint="Apps will deploy at <slug>.yourdomain.dev">
-                <input
-                  required
-                  value={domain}
-                  onChange={(e) => setDomain(e.target.value)}
-                  placeholder="yourdomain.dev"
-                  className={INPUT_CLS}
-                />
-              </Field>
-              <Field label="Owner Email">
-                <input
-                  required
-                  type="email"
-                  value={ownerEmail}
-                  onChange={(e) => setOwnerEmail(e.target.value)}
-                  placeholder="you@example.com"
-                  className={INPUT_CLS}
-                />
-              </Field>
-            </>
-          )}
-
           <Field
-            label={mode === "live" ? "GitHub Token (PAT)" : "GitHub Token (optional)"}
-            hint="Used to read repo pulse, open feedback/pentest issues, and clone private repos."
+            label="Root Domain"
+            hint="HQ will live at hq.<domain>; apps deploy at <slug>.<domain>"
           >
             <input
-              required={mode === "live"}
+              required
+              value={domain}
+              onChange={(e) => setDomain(e.target.value)}
+              placeholder="yourdomain.dev"
+              className={INPUT_CLS}
+            />
+          </Field>
+          <Field
+            label="Owner Email"
+            hint="Authorized via Cloudflare Access for HQ and private apps"
+          >
+            <input
+              required
+              type="email"
+              value={ownerEmail}
+              onChange={(e) => setOwnerEmail(e.target.value)}
+              placeholder="you@example.com"
+              className={INPUT_CLS}
+            />
+          </Field>
+          <Field
+            label="GitHub Token (PAT)"
+            hint="Needs repo + admin:repo_hook (or fine-grained Contents, Issues, Pull Requests, Webhooks)"
+          >
+            <input
+              required
               type="password"
               value={githubToken}
               onChange={(e) => setGithubToken(e.target.value)}
@@ -175,33 +145,20 @@ export function SetupView(props: {
               className={INPUT_CLS}
             />
           </Field>
-
-          {mode === "live" && (
-            <Field
-              label="Cloudflare API Token"
-              hint="Scoped to Tunnel, DNS, and Access Apps for your domain."
-            >
-              <input
-                required
-                type="password"
-                value={cfToken}
-                onChange={(e) => setCfToken(e.target.value)}
-                placeholder="Cloudflare bearer token"
-                className={INPUT_CLS}
-              />
-            </Field>
-          )}
+          <CfTokenField
+            required
+            label="Cloudflare API Token"
+            value={cfToken}
+            onChange={setCfToken}
+            placeholder="Cloudflare bearer token"
+          />
 
           <button
             type="submit"
             disabled={submitting}
             className="w-full min-h-11 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-semibold text-sm transition cursor-pointer"
           >
-            {submitting
-              ? "Configuring…"
-              : mode === "local"
-                ? "Enter Local HQ"
-                : "Provision Tunnel & Open HQ"}
+            {submitting ? "Provisioning…" : "Provision & Open HQ"}
           </button>
         </form>
       </div>

@@ -46,6 +46,7 @@ services:
       DOCKYARD_UPSTREAM: "dockyard:3000"
       DOCKYARD_CONTROL_NETWORK: "${DOCKYARD_CONTROL_NETWORK:-dockyard_control}"
       DOCKYARD_CADDY_ADMIN_SOCKET: "/run/caddy/admin.sock"
+      DOCKYARD_ALLOW_LOCAL_MODE: "${DOCKYARD_ALLOW_LOCAL_MODE:-false}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - dockyard_data:/data
