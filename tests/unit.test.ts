@@ -1843,3 +1843,53 @@ access:
     store.close();
   });
 });
+
+describe("Fast aligned pipeline contracts", () => {
+  test("DockerClient.build omits --pull to reuse local base images and BuildKit cache", async () => {
+    const calls: string[][] = [];
+    const docker = new DockerClient(async (args) => {
+      calls.push(args);
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    });
+
+    await docker.build({ contextDir: "/tmp/app", tag: "dockyard/app:abc12345", sha: "abc12345" });
+
+    expect(calls).toEqual([
+      ["build", "--build-arg", "SOURCE_COMMIT=abc12345", "-t", "dockyard/app:abc12345", "/tmp/app"],
+    ]);
+    expect(calls[0]).not.toContain("--pull");
+  });
+
+  test("starter CI workflows run gitleaks, guardrails, and auto-merge without docker smoke", () => {
+    for (const kind of ["app", "web"]) {
+      const ci = fs.readFileSync(
+        path.resolve(import.meta.dir, "..", "starters", kind, ".github/workflows/ci.yml"),
+        "utf8",
+      );
+      expect(ci).toContain("reusable-gitleaks.yml@v1");
+      expect(ci).toContain("reusable-guardrails.yml@v1");
+      expect(ci).toContain("reusable-auto-merge.yml@v1");
+      expect(ci).toContain("needs: [secrets-scan, verify]");
+      expect(ci).not.toContain("reusable-docker-smoke");
+    }
+  });
+
+  test("starter Dockerfiles copy bun.lock* and place SOURCE_COMMIT after COPY --from=builder", () => {
+    for (const kind of ["app", "web"]) {
+      const df = fs.readFileSync(
+        path.resolve(import.meta.dir, "..", "starters", kind, "Dockerfile"),
+        "utf8",
+      );
+      expect(df).toContain("COPY package.json bun.lock* ./");
+      const lastCopyIdx = df.lastIndexOf("COPY --from=builder");
+      const argIdx = df.indexOf("ARG SOURCE_COMMIT");
+      const envIdx = df.search(/ENV DOCKYARD_COMMIT=\$\{SOURCE_COMMIT\}/);
+      expect(lastCopyIdx).toBeGreaterThan(-1);
+      expect(argIdx).toBeGreaterThan(lastCopyIdx);
+      expect(envIdx).toBeGreaterThan(argIdx);
+      if (kind === "app") {
+        expect(df).toContain("USER bun");
+      }
+    }
+  });
+});
