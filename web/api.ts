@@ -1,4 +1,5 @@
 import { waitForJob } from "../src/client-job.ts";
+import type { SyncResult } from "../src/sync.ts";
 import type {
   AccessMode,
   DeployRecord,
@@ -122,6 +123,7 @@ export const api = {
       "/api/apps",
       body,
     ),
+  syncApps: () => request<SyncResult>("POST", "/api/apps/sync"),
   wireWebhook: (slug: string) =>
     request<{ ok: boolean; created: boolean; id: number; url: string }>(
       "POST",

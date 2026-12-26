@@ -24,6 +24,7 @@ import { GitHubClient, verifyWebhookSignature } from "../src/github.ts";
 import { mergeFindings, parseFindingsJson, parseNucleiJsonl, runPentest } from "../src/pentest.ts";
 import { generateToken, hashToken, SecretBox } from "../src/secrets.ts";
 import { createServer, redactLogSecrets, resolveStaticFile } from "../src/server.ts";
+import { syncGitHubApps } from "../src/sync.ts";
 
 const tmpDirs: string[] = [];
 
@@ -1891,5 +1892,278 @@ describe("Fast aligned pipeline contracts", () => {
         expect(df).toContain("USER bun");
       }
     }
+  });
+});
+
+describe("GitHub GitOps Auto-Sync", () => {
+  test("syncGitHubApps registers valid dockyard repos fail-closed, wires webhooks, deploys only without required env, skips invalid/duplicates, and is idempotent", async () => {
+    const dir = makeTmpDir();
+    const store = new Store(":memory:");
+    const secrets = new SecretBox(dir);
+    const github = new GitHubClient();
+    const caddy = new CaddyClient("/nonexistent.sock");
+    caddy.apply = async () => {};
+
+    const baseDeps = {
+      store,
+      secrets,
+      docker: new DockerClient(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+      caddy,
+      cloudflare: new CloudflareClient(),
+      github,
+      caddyContainer: "dockyard-caddy",
+      dockyardUpstream: "dockyard:3000",
+      controlNetwork: "dockyard_control",
+      dataVolumePrefix: "dockyard",
+    };
+
+    // Unconfigured mode is a no-op.
+    expect(await syncGitHubApps(baseDeps)).toEqual({
+      added: [],
+      deploying: [],
+      needsEnv: [],
+      skipped: [],
+    });
+
+    store.saveConfig({
+      mode: "live",
+      domain: "example.dev",
+      ownerEmail: "owner@example.dev",
+      githubTokenEnc: secrets.encrypt("ghp_sync_token"),
+      githubWebhookSecretEnc: secrets.encrypt("whsec_sync_secret"),
+    });
+    // Pre-existing app to test case-insensitive repo skip and slug collision.
+    store.upsertApp({
+      slug: "taken-slug",
+      repo: "Me/Existing-App",
+      branch: "main",
+      port: 3000,
+      healthcheck: "/healthz",
+      dbMode: "none",
+      memory: "512m",
+      accessMode: "private",
+      allowlistEmails: [],
+      feedbackEnabled: true,
+      activeSha: null,
+      activeContainer: null,
+      status: "idle",
+      cfAccessAppId: null,
+      envEnc: {},
+    });
+
+    const yamls: Record<string, string | null> = {
+      "me/blog": `
+schema: 1
+name: my-blog
+runtime:
+  port: 4000
+  healthcheck: /ready
+  db: sqlite
+  memory: 256m
+access:
+  default: public
+  public_paths:
+    - /api/public/*
+    - /api/public/*
+feedback: false
+`,
+      "me/api-secret": `
+schema: 1
+name: my-api
+env:
+  required:
+    - STRIPE_KEY
+`,
+      "me/no-yaml": null,
+      "me/bad-yaml": "schema: 2\nname: bad",
+      "me/protected-yaml": `
+schema: 1
+name: bad-prot
+access:
+  protected_paths:
+    - /admin
+`,
+      "me/dup-slug": `
+schema: 1
+name: taken-slug
+`,
+    };
+
+    github.listDockyardRepos = async () => [
+      { fullName: "me/existing-app", defaultBranch: "main", private: true },
+      { fullName: "me/blog", defaultBranch: "main", private: false },
+      { fullName: "me/api-secret", defaultBranch: "develop", private: true },
+      { fullName: "me/no-yaml", defaultBranch: "main", private: true },
+      { fullName: "me/bad-yaml", defaultBranch: "main", private: true },
+      { fullName: "me/protected-yaml", defaultBranch: "main", private: true },
+      { fullName: "me/dup-slug", defaultBranch: "main", private: true },
+    ];
+    github.getFileText = async (_tok, repo, filePath) =>
+      filePath === "app.yaml" ? (yamls[repo] ?? null) : null;
+
+    const webhooks: Array<{ repo: string; url: string; secret: string }> = [];
+    github.ensureWebhook = async (_tok, repo, url, secret) => {
+      if (repo === "me/api-secret") throw new Error("No admin hook permission");
+      webhooks.push({ repo, url, secret });
+      return { created: true, id: 1 };
+    };
+
+    const deployed: Array<{ slug: string; kind: "prod"; ref: string }> = [];
+    const deps = {
+      ...baseDeps,
+      deploy: async (_ctx: unknown, opts: { slug: string; kind: "prod"; ref: string }) => {
+        deployed.push(opts);
+      },
+    };
+
+    const first = await syncGitHubApps(deps);
+    expect(first.added).toEqual(["my-blog", "my-api"]);
+    expect(first.deploying).toEqual(["my-blog"]);
+    expect(first.needsEnv).toEqual(["my-api"]);
+    expect(first.skipped.map((s) => s.repo)).toEqual([
+      "me/no-yaml",
+      "me/bad-yaml",
+      "me/protected-yaml",
+      "me/dup-slug",
+    ]);
+
+    // Fail-closed: accessMode forced to "private" even though app.yaml declared "public".
+    const blog = store.getApp("my-blog");
+    expect(blog?.accessMode).toBe("private");
+    expect(blog?.publicPaths).toEqual(["/api/public/*"]);
+    expect(blog?.port).toBe(4000);
+    expect(blog?.healthcheck).toBe("/ready");
+    expect(blog?.dbMode).toBe("sqlite");
+    expect(blog?.memory).toBe("256m");
+    expect(blog?.feedbackEnabled).toBe(false);
+    expect(blog?.status).toBe("idle");
+
+    // App with required env stays idle and is NOT deployed; webhook failure did not block registration.
+    const apiApp = store.getApp("my-api");
+    expect(apiApp?.branch).toBe("develop");
+    expect(apiApp?.accessMode).toBe("private");
+    expect(apiApp?.status).toBe("idle");
+    expect(deployed).toEqual([{ slug: "my-blog", kind: "prod", ref: "main" }]);
+    expect(webhooks).toEqual([
+      {
+        repo: "me/blog",
+        url: "https://hq.example.dev/api/webhooks/github",
+        secret: "whsec_sync_secret",
+      },
+    ]);
+
+    // Repeat run is idempotent (already-registered repos not re-added or re-deployed).
+    const second = await syncGitHubApps(deps);
+    expect(second.added).toEqual([]);
+    expect(second.deploying).toEqual([]);
+    expect(second.needsEnv).toEqual([]);
+    expect(deployed).toHaveLength(1);
+    store.close();
+  });
+
+  test("POST /api/apps/sync returns sync result and DELETE /api/apps/:slug removes dockyard topic best-effort", async () => {
+    const dir = makeTmpDir();
+    const store = new Store(":memory:");
+    const secrets = new SecretBox(dir);
+    const apiToken = generateToken("dy");
+    store.saveConfig({
+      mode: "live",
+      domain: "example.dev",
+      ownerEmail: "owner@example.dev",
+      apiTokenHash: hashToken(apiToken),
+      githubTokenEnc: secrets.encrypt("ghp_api_sync"),
+    });
+
+    const removedTopics: Array<{ token: string; repo: string; topic: string }> = [];
+    const github = new GitHubClient();
+    github.listDockyardRepos = async () => [
+      { fullName: "me/synced-app", defaultBranch: "main", private: true },
+      { fullName: "me/no-manifest", defaultBranch: "main", private: true },
+    ];
+    github.getFileText = async (_tok, repo) =>
+      repo === "me/synced-app"
+        ? "schema: 1\nname: synced-app\nenv:\n  required:\n    - API_KEY\n"
+        : null;
+    github.removeTopic = async (tok, repo, topic) => {
+      removedTopics.push({ token: tok, repo, topic });
+      if (repo === "me/fail-topic") throw new Error("Forbidden");
+    };
+
+    const caddy = new CaddyClient("/nonexistent.sock");
+    caddy.apply = async () => {};
+    const server = createServer({
+      store,
+      secrets,
+      docker: new DockerClient(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+      caddy,
+      cloudflare: new CloudflareClient(),
+      github,
+      webDistDir: dir,
+      commitSha: "sha",
+      caddyContainer: "dockyard-caddy",
+      dockyardUpstream: "dockyard:3000",
+      controlNetwork: "dockyard_control",
+      dataVolumePrefix: "dockyard",
+    });
+    const headers = { Authorization: `Bearer ${apiToken}` };
+
+    // Unauthenticated sync fails closed.
+    expect((await server.request("/api/apps/sync", { method: "POST" })).status).toBe(401);
+
+    // Authenticated POST /api/apps/sync returns SyncResult JSON.
+    const syncRes = await server.request("/api/apps/sync", { method: "POST", headers });
+    expect(syncRes.status).toBe(200);
+    expect(await syncRes.json()).toEqual({
+      added: ["synced-app"],
+      deploying: [],
+      needsEnv: ["synced-app"],
+      skipped: [{ repo: "me/no-manifest", reason: "Missing app.yaml" }],
+    });
+
+    // DELETE /api/apps/:slug calls removeTopic(token, repo, "dockyard").
+    const delRes = await server.request("/api/apps/synced-app", { method: "DELETE", headers });
+    expect(delRes.status).toBe(202);
+    const { job } = (await delRes.json()) as { job: string };
+    await Bun.sleep(15);
+    const jobRes = (await (await server.request(`/api/jobs/${job}`, { headers })).json()) as {
+      state: string;
+      value?: { ok: boolean };
+    };
+    expect(jobRes.state).toBe("done");
+    expect(jobRes.value).toEqual({ ok: true });
+    expect(removedTopics).toEqual([
+      { token: "ghp_api_sync", repo: "me/synced-app", topic: "dockyard" },
+    ]);
+
+    // DELETE still succeeds when removeTopic rejects.
+    store.upsertApp({
+      slug: "fail-topic",
+      repo: "me/fail-topic",
+      branch: "main",
+      port: 3000,
+      healthcheck: "/healthz",
+      dbMode: "none",
+      memory: "512m",
+      accessMode: "private",
+      allowlistEmails: [],
+      feedbackEnabled: true,
+      activeSha: null,
+      activeContainer: null,
+      status: "idle",
+      cfAccessAppId: null,
+      envEnc: {},
+    });
+    const delFailRes = await server.request("/api/apps/fail-topic", { method: "DELETE", headers });
+    expect(delFailRes.status).toBe(202);
+    const { job: failJob } = (await delFailRes.json()) as { job: string };
+    await Bun.sleep(15);
+    const failJobRes = (await (
+      await server.request(`/api/jobs/${failJob}`, { headers })
+    ).json()) as { state: string; value?: { ok: boolean } };
+    expect(failJobRes.state).toBe("done");
+    expect(failJobRes.value).toEqual({ ok: true });
+    expect(store.getApp("fail-topic")).toBeNull();
+    expect(removedTopics).toHaveLength(2);
+    store.close();
   });
 });

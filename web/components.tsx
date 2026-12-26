@@ -188,6 +188,8 @@ export function BoardView(props: {
   apps: AppSummary[];
   feedback: PublicFeedbackRecord[];
   busy: string | null;
+  syncing: boolean;
+  onSync: () => void;
   onRefresh: () => void;
   onOpenApp: (slug: string) => void;
   onAddApp: () => void;
@@ -203,13 +205,19 @@ export function BoardView(props: {
             {props.status.domain} · {props.apps.length} {props.apps.length === 1 ? "app" : "apps"}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={props.onRefresh}
-          className="min-h-11 px-3.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-sm text-zinc-200 transition cursor-pointer"
-        >
-          Refresh Pulse
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={props.syncing || !props.status.hasGithub}
+            onClick={props.onSync}
+            className={BTN_SEC}
+          >
+            {props.syncing ? "Syncing…" : "Sync GitHub"}
+          </button>
+          <button type="button" onClick={props.onRefresh} className={BTN_SEC}>
+            Refresh Pulse
+          </button>
+        </div>
       </div>
 
       <PublicFeedbackPanel

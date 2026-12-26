@@ -27,6 +27,7 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [authBlocked, setAuthBlocked] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
   const [setupCreds, setSetupCreds] = useState<{ apiToken: string; webhookSecret: string } | null>(
     null,
   );
@@ -92,6 +93,30 @@ export function App() {
   useEffect(() => {
     void refreshBoard(true);
   }, [refreshBoard]);
+
+  const syncGithub = async () => {
+    setSyncing(true);
+    try {
+      const r = await api.syncApps();
+      const detail =
+        r.deploying.length && r.needsEnv.length
+          ? `${r.deploying.length} deploying, ${r.needsEnv.length} needs env`
+          : r.deploying.length
+            ? "deploying"
+            : "needs env";
+      notify(
+        "ok",
+        r.added.length
+          ? `Synced: ${r.added.length} added (${detail})`
+          : "All dockyard-tagged repos are synced",
+      );
+      await refreshBoard(true);
+    } catch (err) {
+      notify("err", err instanceof Error ? err.message : "GitHub sync failed");
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   if (loading) {
     return (
@@ -269,6 +294,8 @@ export function App() {
             apps={apps}
             feedback={feedback}
             busy={busy}
+            syncing={syncing}
+            onSync={() => void syncGithub()}
             onRefresh={() => void refreshBoard(true)}
             onOpenApp={(slug) => void openApp(slug)}
             onAddApp={() => setShowAddModal(true)}
