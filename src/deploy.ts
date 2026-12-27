@@ -176,6 +176,7 @@ async function prepare(
     throw new Error(
       "protected_paths is unsupported. Use private/allowlist with access.public_paths instead.",
     );
+  app.requiredEnv = [...manifest.env.required];
   const { db, ...runtime } = manifest.runtime;
   const settings: Runtime = {
     ...runtime,
@@ -278,6 +279,7 @@ async function release(ctx: DeployContext, opts: ReleaseRequest): Promise<Deploy
     let candidate = {
       ...app,
       ...runtime,
+      requiredEnv: [...runtime.required],
       activeContainer: name,
       activeSha: sha,
       status: "running" as const,

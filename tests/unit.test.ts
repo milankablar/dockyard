@@ -1463,6 +1463,7 @@ access:
     });
     expect(r1.status).toBe(201);
     expect(((await r1.json()) as { webhookWired: boolean }).webhookWired).toBe(true);
+    expect(store.getApp("hooked")?.webhookWired).toBe(true);
 
     // Calling POST /api/apps/:slug/webhook again is idempotent (created: false).
     const r2 = await server.request("/api/apps/hooked/webhook", { method: "POST", headers });
@@ -1479,6 +1480,7 @@ access:
     const j3 = (await r3.json()) as { webhookWired: boolean; webhookWarning?: string };
     expect(j3.webhookWired).toBe(false);
     expect(j3.webhookWarning).toContain("admin rights");
+    expect(store.getApp("noperm")?.webhookWired).toBe(false);
     store.close();
   });
 
@@ -1922,6 +1924,7 @@ describe("GitHub GitOps Auto-Sync", () => {
       added: [],
       deploying: [],
       needsEnv: [],
+      webhooksWired: [],
       skipped: [],
     });
 
@@ -2020,6 +2023,7 @@ name: taken-slug
     expect(first.added).toEqual(["my-blog", "my-api"]);
     expect(first.deploying).toEqual(["my-blog"]);
     expect(first.needsEnv).toEqual(["my-api"]);
+    expect(first.webhooksWired).toEqual(["taken-slug"]);
     expect(first.skipped.map((s) => s.repo)).toEqual([
       "me/no-yaml",
       "me/bad-yaml",
@@ -2031,6 +2035,8 @@ name: taken-slug
     const blog = store.getApp("my-blog");
     expect(blog?.accessMode).toBe("private");
     expect(blog?.publicPaths).toEqual(["/api/public/*"]);
+    expect(blog?.requiredEnv).toEqual([]);
+    expect(blog?.webhookWired).toBe(true);
     expect(blog?.port).toBe(4000);
     expect(blog?.healthcheck).toBe("/ready");
     expect(blog?.dbMode).toBe("sqlite");
@@ -2042,11 +2048,19 @@ name: taken-slug
     const apiApp = store.getApp("my-api");
     expect(apiApp?.branch).toBe("develop");
     expect(apiApp?.accessMode).toBe("private");
+    expect(apiApp?.requiredEnv).toEqual(["STRIPE_KEY"]);
+    expect(apiApp?.webhookWired).toBe(false);
     expect(apiApp?.status).toBe("idle");
+    expect(store.getApp("taken-slug")?.webhookWired).toBe(true);
     expect(deployed).toEqual([{ slug: "my-blog", kind: "prod", ref: "main" }]);
     expect(webhooks).toEqual([
       {
         repo: "me/blog",
+        url: "https://hq.example.dev/api/webhooks/github",
+        secret: "whsec_sync_secret",
+      },
+      {
+        repo: "Me/Existing-App",
         url: "https://hq.example.dev/api/webhooks/github",
         secret: "whsec_sync_secret",
       },
@@ -2057,6 +2071,7 @@ name: taken-slug
     expect(second.added).toEqual([]);
     expect(second.deploying).toEqual([]);
     expect(second.needsEnv).toEqual([]);
+    expect(second.webhooksWired).toEqual([]);
     expect(deployed).toHaveLength(1);
     store.close();
   });
@@ -2117,6 +2132,7 @@ name: taken-slug
       added: ["synced-app"],
       deploying: [],
       needsEnv: ["synced-app"],
+      webhooksWired: [],
       skipped: [{ repo: "me/no-manifest", reason: "Missing app.yaml" }],
     });
 
@@ -2164,6 +2180,173 @@ name: taken-slug
     expect(failJobRes.value).toEqual({ ok: true });
     expect(store.getApp("fail-topic")).toBeNull();
     expect(removedTopics).toHaveLength(2);
+    store.close();
+  });
+
+  test("surfaces requiredEnv/missingEnv via API, clears once saved, persists webhookWired, and retries only unwired apps", async () => {
+    const dir = makeTmpDir();
+    const dbPath = path.join(dir, "legacy.db");
+    // Simulate a pre-v2.3.1 SQLite DB without required_env_json / webhook_wired columns.
+    const legacyStore = new Store(dbPath);
+    legacyStore.sqlite.exec("ALTER TABLE apps DROP COLUMN required_env_json");
+    legacyStore.sqlite.exec("ALTER TABLE apps DROP COLUMN webhook_wired");
+    legacyStore.sqlite
+      .query(
+        `INSERT INTO apps (slug, repo, branch, port, healthcheck, db_mode, memory, access_mode, allowlist_json, feedback_enabled, status, env_json, created_at, updated_at)
+         VALUES ('legacy', 'me/legacy', 'main', 3000, '/healthz', 'none', '512m', 'private', '[]', 1, 'idle', '{}', '2026-01-01', '2026-01-01')`,
+      )
+      .run();
+    legacyStore.close();
+
+    const store = new Store(dbPath);
+    const legacy = store.getApp("legacy");
+    expect(legacy?.requiredEnv).toEqual([]);
+    expect(legacy?.webhookWired).toBe(false);
+
+    const secrets = new SecretBox(dir);
+    const apiToken = generateToken("dy");
+    store.saveConfig({
+      mode: "live",
+      domain: "example.dev",
+      ownerEmail: "owner@example.dev",
+      apiTokenHash: hashToken(apiToken),
+      githubTokenEnc: secrets.encrypt("ghp_tok"),
+      githubWebhookSecretEnc: secrets.encrypt("whsec_tok"),
+    });
+
+    const baseApp = {
+      branch: "main",
+      port: 3000,
+      healthcheck: "/healthz",
+      dbMode: "none" as const,
+      memory: "512m",
+      accessMode: "private" as const,
+      allowlistEmails: [],
+      feedbackEnabled: true,
+      activeSha: null,
+      activeContainer: null,
+      status: "idle" as const,
+      cfAccessAppId: null,
+      envEnc: {},
+    };
+    store.upsertApp({
+      ...baseApp,
+      slug: "wired-app",
+      repo: "me/wired-app",
+      webhookWired: true,
+    });
+    store.upsertApp({
+      ...baseApp,
+      slug: "retry-ok",
+      repo: "me/retry-ok",
+      webhookWired: false,
+    });
+    store.upsertApp({
+      ...baseApp,
+      slug: "needs-secret",
+      repo: "me/needs-secret",
+      requiredEnv: ["API_KEY", "DB_URL"],
+      webhookWired: false,
+    });
+
+    const hookCalls: string[] = [];
+    let failLegacyOnce = true;
+    const github = new GitHubClient();
+    github.listDockyardRepos = async () => [];
+    github.ensureWebhook = async (_tok, repo) => {
+      hookCalls.push(repo);
+      if (repo === "me/legacy" && failLegacyOnce) {
+        failLegacyOnce = false;
+        throw new Error("Temporary GitHub error");
+      }
+      return { created: true, id: 7 };
+    };
+
+    const caddy = new CaddyClient("/nonexistent.sock");
+    caddy.apply = async () => {};
+    const deps = {
+      store,
+      secrets,
+      docker: new DockerClient(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+      caddy,
+      cloudflare: new CloudflareClient(),
+      github,
+      webDistDir: dir,
+      commitSha: "sha",
+      caddyContainer: "dockyard-caddy",
+      dockyardUpstream: "dockyard:3000",
+      controlNetwork: "dockyard_control",
+      dataVolumePrefix: "dockyard",
+    };
+    const server = createServer(deps);
+    const headers = { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" };
+
+    // API surfaces requiredEnv & missingEnv (key names only) and webhookWired.
+    const before = (await (await server.request("/api/apps/needs-secret", { headers })).json()) as {
+      app: {
+        requiredEnv: string[];
+        missingEnv: string[];
+        webhookWired: boolean;
+        envKeys: string[];
+      };
+    };
+    expect(before.app.requiredEnv).toEqual(["API_KEY", "DB_URL"]);
+    expect(before.app.missingEnv).toEqual(["API_KEY", "DB_URL"]);
+    expect(before.app.webhookWired).toBe(false);
+
+    // Saving required keys via PUT /api/apps/:slug/env clears missingEnv without leaking values.
+    const envRes = await server.request("/api/apps/needs-secret/env", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ set: { API_KEY: "secret_a", DB_URL: "secret_b" }, unset: [] }),
+    });
+    expect(envRes.status).toBe(202);
+    const { job } = (await envRes.json()) as { job: string };
+    await Bun.sleep(15);
+    expect((await server.request(`/api/jobs/${job}`, { headers })).status).toBe(200);
+
+    const afterText = await (await server.request("/api/apps/needs-secret", { headers })).text();
+    expect(afterText).not.toContain("secret_a");
+    expect(afterText).not.toContain("secret_b");
+    const after = JSON.parse(afterText) as {
+      app: { requiredEnv: string[]; missingEnv: string[]; envKeys: string[] };
+    };
+    expect(after.app.requiredEnv).toEqual(["API_KEY", "DB_URL"]);
+    expect(after.app.missingEnv).toEqual([]);
+    expect(after.app.envKeys).toEqual(["API_KEY", "DB_URL"]);
+
+    // POST /api/apps/:slug/webhook persists webhookWired: true.
+    const whRes = await server.request("/api/apps/needs-secret/webhook", {
+      method: "POST",
+      headers,
+    });
+    expect(whRes.status).toBe(200);
+    expect(store.getApp("needs-secret")?.webhookWired).toBe(true);
+    const detailAfterWh = (await (
+      await server.request("/api/apps/needs-secret", { headers })
+    ).json()) as { app: { webhookWired: boolean } };
+    expect(detailAfterWh.app.webhookWired).toBe(true);
+
+    // syncGitHubApps retries ONLY unwired apps; one failure (me/legacy) does not abort me/retry-ok.
+    hookCalls.length = 0;
+    const tick1 = await syncGitHubApps(deps);
+    expect(hookCalls).toEqual(["me/legacy", "me/retry-ok"]);
+    expect(tick1.webhooksWired).toEqual(["retry-ok"]);
+    expect(store.getApp("legacy")?.webhookWired).toBe(false);
+    expect(store.getApp("retry-ok")?.webhookWired).toBe(true);
+
+    // Next tick retries me/legacy again, succeeds, persists webhookWired: true, reports slug.
+    hookCalls.length = 0;
+    const tick2 = await syncGitHubApps(deps);
+    expect(hookCalls).toEqual(["me/legacy"]);
+    expect(tick2.webhooksWired).toEqual(["legacy"]);
+    expect(store.getApp("legacy")?.webhookWired).toBe(true);
+
+    // Subsequent sync tick makes 0 ensureWebhook calls once all apps are wired.
+    hookCalls.length = 0;
+    const tick3 = await syncGitHubApps(deps);
+    expect(hookCalls).toEqual([]);
+    expect(tick3.webhooksWired).toEqual([]);
     store.close();
   });
 });

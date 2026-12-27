@@ -559,6 +559,22 @@ export function AppDetailView(props: {
               </p>
             </div>
 
+            {app.missingEnv && app.missingEnv.length > 0 && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 flex flex-wrap items-center gap-1.5">
+                <span>Missing required env:</span>
+                {app.missingEnv.map((key) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setEnvKey(key)}
+                    className="px-2 py-0.5 rounded-md border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 font-mono text-amber-200 cursor-pointer"
+                  >
+                    {key}
+                  </button>
+                ))}
+              </div>
+            )}
+
             <form
               onSubmit={(e) => {
                 e.preventDefault();

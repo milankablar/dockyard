@@ -8,6 +8,7 @@ export interface SyncResult {
   added: string[];
   deploying: string[];
   needsEnv: string[];
+  webhooksWired: string[];
   skipped: Array<{ repo: string; reason: string }>;
 }
 
@@ -26,11 +27,35 @@ export function syncGitHubApps(
   opts?: { autoDeploy?: boolean },
 ): Promise<SyncResult> {
   return serialize("github-sync", async () => {
-    const res: SyncResult = { added: [], deploying: [], needsEnv: [], skipped: [] };
+    const res: SyncResult = {
+      added: [],
+      deploying: [],
+      needsEnv: [],
+      webhooksWired: [],
+      skipped: [],
+    };
     const cfg = deps.store.getConfig();
     if (cfg.mode === "unconfigured" || !cfg.githubTokenEnc) return res;
     const token = deps.secrets.decrypt(cfg.githubTokenEnc);
-    const known = new Set(deps.store.listApps().map((a) => a.repo.toLowerCase()));
+    const existing = deps.store.listApps();
+    const known = new Set(existing.map((a) => a.repo.toLowerCase()));
+    const webhookUrl = `https://hq.${cfg.domain}/api/webhooks/github`;
+    const webhookSecret =
+      cfg.mode === "live" && cfg.githubWebhookSecretEnc
+        ? deps.secrets.decrypt(cfg.githubWebhookSecretEnc)
+        : null;
+    const wireWebhook = async (slug: string, repo: string) => {
+      if (!webhookSecret) return false;
+      try {
+        await deps.github.ensureWebhook(token, repo, webhookUrl, webhookSecret);
+        const cur = deps.store.getApp(slug);
+        if (cur) deps.store.upsertApp({ ...cur, webhookWired: true });
+        return true;
+      } catch (e) {
+        console.warn(`Auto-sync webhook failed for ${repo}:`, errMsg(e));
+        return false;
+      }
+    };
 
     for (const repo of await deps.github.listDockyardRepos(token)) {
       if (known.has(repo.fullName.toLowerCase())) continue;
@@ -66,6 +91,8 @@ export function syncGitHubApps(
         accessMode: "private",
         allowlistEmails: [],
         publicPaths: Array.from(new Set(manifest.access.public_paths)),
+        requiredEnv: [...manifest.env.required],
+        webhookWired: false,
         feedbackEnabled: manifest.feedback,
         status: "idle",
         activeSha: null,
@@ -73,17 +100,7 @@ export function syncGitHubApps(
         cfAccessAppId: null,
         envEnc: {},
       });
-
-      if (cfg.mode === "live" && cfg.githubWebhookSecretEnc) {
-        await deps.github
-          .ensureWebhook(
-            token,
-            repo.fullName,
-            `https://hq.${cfg.domain}/api/webhooks/github`,
-            deps.secrets.decrypt(cfg.githubWebhookSecretEnc),
-          )
-          .catch((e) => console.warn(`Auto-sync webhook failed for ${repo.fullName}:`, errMsg(e)));
-      }
+      await wireWebhook(manifest.name, repo.fullName);
 
       known.add(repo.fullName.toLowerCase());
       res.added.push(manifest.name);
@@ -98,6 +115,9 @@ export function syncGitHubApps(
         }
       } else res.needsEnv.push(manifest.name);
     }
+    for (const app of existing)
+      if (!app.webhookWired && (await wireWebhook(app.slug, app.repo)))
+        res.webhooksWired.push(app.slug);
     return res;
   });
 }

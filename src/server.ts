@@ -449,7 +449,7 @@ export function createServer(deps: ServerDeps): Hono {
       return c.json({ error: `App "${parsed.data.slug}" already exists` }, 409);
     }
 
-    const created = deps.store.upsertApp({
+    let created = deps.store.upsertApp({
       slug: parsed.data.slug,
       repo: parsed.data.repo,
       branch: parsed.data.branch,
@@ -478,6 +478,7 @@ export function createServer(deps: ServerDeps): Hono {
           deps.secrets.decrypt(cfg.githubWebhookSecretEnc),
         );
         webhookWired = true;
+        created = deps.store.upsertApp({ ...created, webhookWired: true });
       } catch (err) {
         webhookWarning = err instanceof Error ? err.message : "Failed to wire GitHub webhook";
       }
@@ -511,6 +512,8 @@ export function createServer(deps: ServerDeps): Hono {
       url,
       deps.secrets.decrypt(cfg.githubWebhookSecretEnc),
     );
+    const current = deps.store.getApp(item.slug);
+    if (current) deps.store.upsertApp({ ...current, webhookWired: true });
     return c.json({ ok: true, created: res.created, id: res.id, url });
   });
 
@@ -810,6 +813,8 @@ export function createServer(deps: ServerDeps): Hono {
 function sanitizeApp(app: ReturnType<Store["listApps"]>[number], mode: string, domain: string) {
   const scheme = mode === "live" ? "https" : "http";
   const suffix = mode === "live" ? "" : localSuffix();
+  const envKeys = Object.keys(app.envEnc).sort();
+  const requiredEnv = app.requiredEnv ?? [];
   return {
     slug: app.slug,
     repo: app.repo,
@@ -825,7 +830,10 @@ function sanitizeApp(app: ReturnType<Store["listApps"]>[number], mode: string, d
     activeSha: app.activeSha,
     status: app.status,
     liveUrl: `${scheme}://${app.slug}.${domain}${suffix}`,
-    envKeys: Object.keys(app.envEnc).sort(),
+    envKeys,
+    requiredEnv,
+    missingEnv: requiredEnv.filter((key) => !envKeys.includes(key)),
+    webhookWired: Boolean(app.webhookWired),
     createdAt: app.createdAt,
     updatedAt: app.updatedAt,
   };

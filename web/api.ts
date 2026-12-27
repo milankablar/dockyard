@@ -40,6 +40,9 @@ export interface AppSummary {
   status: "idle" | "building" | "running" | "failed";
   liveUrl: string;
   envKeys: string[];
+  requiredEnv?: string[];
+  missingEnv?: string[];
+  webhookWired?: boolean;
   previews?: DeployRecord[];
   latestScan?: ScanRecord | null;
   pulse?: GitHubPulse | null;

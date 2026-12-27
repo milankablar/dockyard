@@ -108,6 +108,8 @@ export interface AppRecord {
   accessMode: AccessMode;
   allowlistEmails: string[];
   publicPaths?: string[];
+  requiredEnv?: string[];
+  webhookWired?: boolean;
   feedbackEnabled: boolean;
   activeSha: string | null;
   activeContainer: string | null;

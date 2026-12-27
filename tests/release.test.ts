@@ -294,6 +294,7 @@ test("deployApp enforces checkExposure when public_paths are configured and reje
   expect(done.status).toBe("running");
   expect(checkedExposure).toBe(true);
   expect(store.getApp(slug)?.publicPaths).toEqual(["/api/public/*"]);
+  expect(store.getApp(slug)?.requiredEnv).toEqual(["KEY"]);
   expect(calls.length).toBeGreaterThan(0);
 });
 
