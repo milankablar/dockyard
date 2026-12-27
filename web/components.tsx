@@ -289,6 +289,11 @@ export function BoardView(props: {
                       scan: {app.latestScan.status}
                     </span>
                   )}
+                  {app.missingEnv && app.missingEnv.length > 0 && (
+                    <span className="px-2 py-0.5 rounded-md border border-amber-500/30 bg-amber-500/15 text-amber-300">
+                      Needs env: {app.missingEnv.join(", ")}
+                    </span>
+                  )}
                 </div>
 
                 {app.pulse && !app.pulse.error && (

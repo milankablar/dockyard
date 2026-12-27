@@ -22,6 +22,8 @@ interface AppRow {
   access_mode: string;
   allowlist_json: string;
   public_paths_json: string | null;
+  required_env_json: string | null;
+  webhook_wired: number | null;
   feedback_enabled: number;
   active_sha: string | null;
   active_container: string | null;
@@ -92,17 +94,19 @@ export class Store {
     this.sqlite = new Database(dbPath, { create: true });
     this.sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
     this.migrate();
-    for (const [table, column] of [
+    for (const [table, column, type] of [
       ["apps", "audience"],
       ["apps", "public_paths_json"],
+      ["apps", "required_env_json"],
+      ["apps", "webhook_wired", "INTEGER"],
       ["deploys", "runtime_json"],
       ["deploys", "image"],
       ["deploys", "touched_at"],
-    ] as const) {
+    ] as ReadonlyArray<readonly [string, string, string?]>) {
       const exists = this.sqlite
         .query("SELECT 1 FROM pragma_table_info(?) WHERE name=?")
         .get(table, column);
-      if (!exists) this.sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+      if (!exists) this.sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type ?? "TEXT"}`);
     }
     this.sqlite.exec("CREATE INDEX IF NOT EXISTS deploy_history ON deploys(slug,created_at DESC)");
   }
@@ -209,9 +213,9 @@ export class Store {
       .query(
         `INSERT INTO apps (
           slug, repo, branch, port, healthcheck, db_mode, memory, access_mode,
-          allowlist_json, public_paths_json, feedback_enabled, active_sha, active_container, status,
+          allowlist_json, public_paths_json, required_env_json, webhook_wired, feedback_enabled, active_sha, active_container, status,
           cf_access_app_id, audience, env_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO UPDATE SET
           repo = excluded.repo,
           branch = excluded.branch,
@@ -222,6 +226,8 @@ export class Store {
           access_mode = excluded.access_mode,
           allowlist_json = excluded.allowlist_json,
           public_paths_json = excluded.public_paths_json,
+          required_env_json = excluded.required_env_json,
+          webhook_wired = excluded.webhook_wired,
           feedback_enabled = excluded.feedback_enabled,
           active_sha = excluded.active_sha,
           active_container = excluded.active_container,
@@ -241,6 +247,8 @@ export class Store {
         app.accessMode,
         JSON.stringify(app.allowlistEmails),
         JSON.stringify(app.publicPaths ?? []),
+        JSON.stringify(app.requiredEnv ?? []),
+        app.webhookWired ? 1 : 0,
         app.feedbackEnabled ? 1 : 0,
         app.activeSha,
         app.activeContainer,
@@ -542,6 +550,8 @@ function mapApp(r: AppRow): AppRecord {
     accessMode: (r.access_mode as AccessMode) || "private",
     allowlistEmails: JSON.parse(r.allowlist_json) as string[],
     publicPaths: r.public_paths_json ? (JSON.parse(r.public_paths_json) as string[]) : [],
+    requiredEnv: r.required_env_json ? (JSON.parse(r.required_env_json) as string[]) : [],
+    webhookWired: r.webhook_wired === 1,
     feedbackEnabled: r.feedback_enabled === 1,
     activeSha: r.active_sha,
     activeContainer: r.active_container,

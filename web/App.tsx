@@ -104,11 +104,13 @@ export function App() {
           : r.deploying.length
             ? "deploying"
             : "needs env";
+      const parts = [
+        r.added.length ? `${r.added.length} added (${detail})` : "",
+        r.webhooksWired?.length ? `${r.webhooksWired.length} webhook(s) wired` : "",
+      ].filter(Boolean);
       notify(
         "ok",
-        r.added.length
-          ? `Synced: ${r.added.length} added (${detail})`
-          : "All dockyard-tagged repos are synced",
+        parts.length ? `Synced: ${parts.join(", ")}` : "All dockyard-tagged repos are synced",
       );
       await refreshBoard(true);
     } catch (err) {
